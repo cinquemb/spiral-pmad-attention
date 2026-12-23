@@ -1,0 +1,37 @@
+python3 -c "
+import pyarrow.parquet as pq
+import tiktoken
+
+enc = tiktoken.get_encoding('o200k_base') # 200k frontier BPE subword tokenizer (clamped cleanly to 32k/64k/128k in C++)
+pf = pq.ParquetFile('train-00000-of-00002.parquet')
+
+with open('wikitext103_bpe_ids.txt', 'w') as out:
+    n_trn = 0
+    for batch in pf.iter_batches(batch_size=1024, columns=['text']):
+        for line in batch['text'].to_pylist():
+            if line:
+                toks = [str(tid) for tid in enc.encode(line, disallowed_special=())]
+                if toks:
+                    out.write(' '.join(toks) + ' ')
+                    n_trn += len(toks)
+                    if n_trn >= 2000000:
+                        break
+        if n_trn >= 2000000:
+            break
+
+    n_tst = 0
+    pf_test = pq.ParquetFile('test-00000-of-00001.parquet')
+    for batch in pf_test.iter_batches(batch_size=1024, columns=['text']):
+        for line in batch['text'].to_pylist():
+            if line:
+                toks = [str(tid) for tid in enc.encode(line, disallowed_special=())]
+                if toks:
+                    out.write(' '.join(toks) + ' ')
+                    n_tst += len(toks)
+                    if n_tst >= 10000:
+                        break
+        if n_tst >= 10000:
+            break
+
+print(f'Wrote {n_trn} train + {n_tst} test subword BPE tokens!')
+"

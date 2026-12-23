@@ -480,11 +480,11 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
     std::vector<double> class_rep_prob(K_top * K_class_rep, 0.0);
 
     // 2^21 = 2,097,152 collision-free phase-routed MoE, skip-triad & n-gram basins
+    // Parameterized BASIN_K = 4 (change this single constant to test 8, 16, or 64 later)
     const int NGRAM_BASINS = 2097152;
-    std::vector<int> ng_top1_tok(NGRAM_BASINS, -1);
-    std::vector<int> ng_top2_tok(NGRAM_BASINS, -1);
-    std::vector<uint16_t> ng_top1_cnt(NGRAM_BASINS, 0);
-    std::vector<uint16_t> ng_top2_cnt(NGRAM_BASINS, 0);
+    const int BASIN_K = 2;
+    std::vector<int> ng_tok(static_cast<size_t>(NGRAM_BASINS) * BASIN_K, -1);
+    std::vector<uint16_t> ng_cnt(static_cast<size_t>(NGRAM_BASINS) * BASIN_K, 0);
     std::vector<uint16_t> ng_tot_cnt(NGRAM_BASINS, 0);
 
     // Normalized inference operators (training accumulators scoped & freed after training)
@@ -497,27 +497,40 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
     auto record_basin = [&](int b_idx, int v) {
         if (ng_tot_cnt[b_idx] < 65000) ng_tot_cnt[b_idx]++;
-        if (ng_top1_tok[b_idx] == v) {
-            if (ng_top1_cnt[b_idx] < 65000) ng_top1_cnt[b_idx]++;
-        } else if (ng_top2_tok[b_idx] == v) {
-            if (ng_top2_cnt[b_idx] < 65000) ng_top2_cnt[b_idx]++;
-            if (ng_top2_cnt[b_idx] > ng_top1_cnt[b_idx]) {
-                std::swap(ng_top1_tok[b_idx], ng_top2_tok[b_idx]);
-                std::swap(ng_top1_cnt[b_idx], ng_top2_cnt[b_idx]);
+        size_t base = static_cast<size_t>(b_idx) * BASIN_K;
+
+        // 1. Check if v is already tracked in one of the BASIN_K slots
+        for (int r = 0; r < BASIN_K; ++r) {
+            if (ng_tok[base + r] == v) {
+                if (ng_cnt[base + r] < 65000) ng_cnt[base + r]++;
+                while (r > 0 && ng_cnt[base + r] > ng_cnt[base + r - 1]) {
+                    std::swap(ng_tok[base + r], ng_tok[base + r - 1]);
+                    std::swap(ng_cnt[base + r], ng_cnt[base + r - 1]);
+                    --r;
+                }
+                return;
             }
-        } else if (ng_top1_tok[b_idx] == -1) {
-            ng_top1_tok[b_idx] = v;
-            ng_top1_cnt[b_idx] = 1;
-        } else if (ng_top2_tok[b_idx] == -1) {
-            ng_top2_tok[b_idx] = v;
-            ng_top2_cnt[b_idx] = 1;
-        } else if (ng_top2_cnt[b_idx] > 1) {
-            ng_top2_cnt[b_idx]--;
+        }
+
+        // 2. Check for an empty slot
+        for (int r = 0; r < BASIN_K; ++r) {
+            if (ng_tok[base + r] == -1) {
+                ng_tok[base + r] = v;
+                ng_cnt[base + r] = 1;
+                return;
+            }
+        }
+
+        // 3. Space-Saving / Misra-Gries replacement on the lowest-count slot (BASIN_K - 1)
+        size_t last = base + (BASIN_K - 1);
+        if (ng_cnt[last] > 1) {
+            ng_cnt[last]--;
         } else {
-            ng_top2_tok[b_idx] = v;
-            ng_top2_cnt[b_idx] = 1;
+            ng_tok[last] = v;
+            ng_cnt[last] = 1;
         }
     };
+
 
     auto route_top2_experts = [&](const std::vector<Quat>& ctx_q, int& e1, int& e2, double& pi1, double& pi2) {
         double scores[N_EXP];
@@ -933,8 +946,9 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::array<int, 64> ep_ring{};
         ep_ring.fill(-1);
 
-        std::vector<int> cand_ids(K_attr + K_class_rep + 64);
-        std::vector<double> cand_probs(K_attr + K_class_rep + 64);
+        const int MAX_EXTRA = 256;
+        std::vector<int> cand_ids(K_attr + K_class_rep + MAX_EXTRA + 32);
+        std::vector<double> cand_probs(K_attr + K_class_rep + MAX_EXTRA + 32);
         std::array<int, 16> hist{};
 
         for (int t = 0; t < test_L; ++t) {
@@ -999,27 +1013,30 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             }
 
-            std::array<int, 36> extra_toks{};
-            std::array<double, 36> extra_boosts{};
+            std::array<int, MAX_EXTRA> extra_toks{};
+            std::array<double, MAX_EXTRA> extra_boosts{};
             int n_extra = 0;
             double max_lock_coh = 0.0;
 
+            // UPGRADE #3: RG Rational Spectral Filter over Top-BASIN_K continuations
+            // (PMADLean.Renormalization: rg_flow_c_theorem_analog)
+            const double Omega_basin_sq = 16.0; // Omega_basin = 4.0 counts
             auto query_basin = [&](int b_idx, double gain) {
                 double tot_ng = static_cast<double>(ng_tot_cnt[b_idx]);
                 if (tot_ng >= 2.0) {
-                    double conf_n = tot_ng / (tot_ng + 4.0);
-                    double dom_ratio = static_cast<double>(ng_top1_cnt[b_idx]) / tot_ng;
-                    max_lock_coh = std::max(max_lock_coh, conf_n * dom_ratio);
-                    int v1 = ng_top1_tok[b_idx];
-                    if (v1 >= 0 && n_extra < 36) {
-                        extra_toks[n_extra] = v1;
-                        extra_boosts[n_extra] = 1.0 + gain * conf_n * dom_ratio;
-                        n_extra++;
-                    }
-                    int v2 = ng_top2_tok[b_idx];
-                    if (v2 >= 0 && n_extra < 36) {
-                        extra_toks[n_extra] = v2;
-                        extra_boosts[n_extra] = 1.0 + 0.7 * gain * conf_n * (static_cast<double>(ng_top2_cnt[b_idx]) / tot_ng);
+                    size_t base = static_cast<size_t>(b_idx) * BASIN_K;
+                    double tot_sq = tot_ng * tot_ng;
+                    double rg_filter = tot_sq / (tot_sq + Omega_basin_sq);
+                    double dom_ratio = static_cast<double>(ng_cnt[base]) / tot_ng;
+                    max_lock_coh = std::max(max_lock_coh, rg_filter * dom_ratio);
+
+                    for (int r = 0; r < BASIN_K; ++r) {
+                        int vr = ng_tok[base + r];
+                        if (vr < 0 || n_extra >= MAX_EXTRA) break;
+                        double rank_share = static_cast<double>(ng_cnt[base + r]) / tot_ng;
+                        double rank_decay = 1.0 / (1.0 + 0.35 * static_cast<double>(r));
+                        extra_toks[n_extra] = vr;
+                        extra_boosts[n_extra] = 1.0 + gain * rank_decay * rg_filter * rank_share;
                         n_extra++;
                     }
                 }
@@ -1028,7 +1045,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             auto query_fast_basin = [&](uint32_t h_key, double gain) {
                 int f_idx = static_cast<int>(h_key & (FAST_BASINS - 1));
                 double tot_f = static_cast<double>(fast_tot_cnt[f_idx]);
-                if (tot_f >= 1.0 && fast_top1_tok[f_idx] >= 0 && n_extra < 36) {
+                if (tot_f >= 1.0 && fast_top1_tok[f_idx] >= 0 && n_extra < MAX_EXTRA) {
                     double conf_f = tot_f / (tot_f + 1.5);
                     double dom_f = static_cast<double>(fast_top1_cnt[f_idx]) / tot_f;
                     extra_toks[n_extra] = fast_top1_tok[f_idx];
@@ -1125,7 +1142,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
             int n_cands = 0;
             double sum_raw_bg = 0.0;
-            std::array<bool, 36> extra_matched{};
+            std::array<bool, MAX_EXTRA> extra_matched{};
 
             auto score_candidate = [&](int v, double base_w) {
                 const Quat* vq = &word_spin[static_cast<size_t>(v) * N_spin];
@@ -1284,6 +1301,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
     };
 
 
+
     auto t_inf0 = Clock::now();
     for (int it = 0; it < infer_iters; ++it) {
         run_resonant_inference();
@@ -1295,9 +1313,9 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         vec_bytes(sideband_rot) + vec_bytes(exp_sb_rot) + vec_bytes(skip_sb_rot) +
         vec_bytes(class_trans) + vec_bytes(class_row_sum) + vec_bytes(class_rep_tok) + vec_bytes(class_rep_prob) +
         vec_bytes(adj_row_ptr) + vec_bytes(adj_tok) + vec_bytes(adj_weight) +
-        vec_bytes(ng_top1_tok) + vec_bytes(ng_top2_tok) +
-        vec_bytes(ng_top1_cnt) + vec_bytes(ng_top2_cnt) + vec_bytes(ng_tot_cnt) +
+        vec_bytes(ng_tok) + vec_bytes(ng_cnt) + vec_bytes(ng_tot_cnt) +
         vec_bytes(word_total_out) + vec_bytes(word_class) + vec_bytes(p_uni);
+
 
     return {
         std::chrono::duration<double, std::milli>(t_inf1 - t_inf0).count() / infer_iters,

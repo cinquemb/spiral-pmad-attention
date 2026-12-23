@@ -879,7 +879,33 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
     double last_nll = 0.0;
     int last_top1 = 0, last_top5 = 0;
 
+    // Snapshot trained word_spin so infer_iters > 1 stays strictly causal & repeatable
+    const std::vector<Quat> base_word_spin = word_spin;
+
     auto run_resonant_inference = [&]() {
+        word_spin = base_word_spin;
+
+        // Fast test-time closed-loop backaction overlay (~2 MB, reset per pass)
+        const int FAST_BASINS = 262144; // 2^18 fast episodic n-gram basins
+        std::vector<int> fast_top1_tok(FAST_BASINS, -1);
+        std::vector<uint16_t> fast_top1_cnt(FAST_BASINS, 0);
+        std::vector<uint16_t> fast_tot_cnt(FAST_BASINS, 0);
+
+        auto record_fast_basin = [&](int b_idx, int tok) {
+            if (fast_tot_cnt[b_idx] < 65000) fast_tot_cnt[b_idx]++;
+            if (fast_top1_tok[b_idx] == tok) {
+                if (fast_top1_cnt[b_idx] < 65000) fast_top1_cnt[b_idx]++;
+            } else if (fast_top1_tok[b_idx] == -1) {
+                fast_top1_tok[b_idx] = tok;
+                fast_top1_cnt[b_idx] = 1;
+            } else if (fast_top1_cnt[b_idx] > 1) {
+                fast_top1_cnt[b_idx]--;
+            } else {
+                fast_top1_tok[b_idx] = tok;
+                fast_top1_cnt[b_idx] = 1;
+            }
+        };
+
         const int D_MAX = 16;
         std::vector<Quat> stack_spin((D_MAX + 2) * N_spin, {1.0, 0.0, 0.0, 0.0});
         std::array<int, 18> stack_opener{};
@@ -907,8 +933,8 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::array<int, 64> ep_ring{};
         ep_ring.fill(-1);
 
-        std::vector<int> cand_ids(K_attr + K_class_rep + 48);
-        std::vector<double> cand_probs(K_attr + K_class_rep + 48);
+        std::vector<int> cand_ids(K_attr + K_class_rep + 64);
+        std::vector<double> cand_probs(K_attr + K_class_rep + 64);
         std::array<int, 16> hist{};
 
         for (int t = 0; t < test_L; ++t) {
@@ -973,8 +999,8 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             }
 
-            std::array<int, 28> extra_toks{};
-            std::array<double, 28> extra_boosts{};
+            std::array<int, 36> extra_toks{};
+            std::array<double, 36> extra_boosts{};
             int n_extra = 0;
             double max_lock_coh = 0.0;
 
@@ -985,13 +1011,13 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                     double dom_ratio = static_cast<double>(ng_top1_cnt[b_idx]) / tot_ng;
                     max_lock_coh = std::max(max_lock_coh, conf_n * dom_ratio);
                     int v1 = ng_top1_tok[b_idx];
-                    if (v1 >= 0 && n_extra < 28) {
+                    if (v1 >= 0 && n_extra < 36) {
                         extra_toks[n_extra] = v1;
                         extra_boosts[n_extra] = 1.0 + gain * conf_n * dom_ratio;
                         n_extra++;
                     }
                     int v2 = ng_top2_tok[b_idx];
-                    if (v2 >= 0 && n_extra < 28) {
+                    if (v2 >= 0 && n_extra < 36) {
                         extra_toks[n_extra] = v2;
                         extra_boosts[n_extra] = 1.0 + 0.7 * gain * conf_n * (static_cast<double>(ng_top2_cnt[b_idx]) / tot_ng);
                         n_extra++;
@@ -999,12 +1025,26 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             };
 
+            auto query_fast_basin = [&](uint32_t h_key, double gain) {
+                int f_idx = static_cast<int>(h_key & (FAST_BASINS - 1));
+                double tot_f = static_cast<double>(fast_tot_cnt[f_idx]);
+                if (tot_f >= 1.0 && fast_top1_tok[f_idx] >= 0 && n_extra < 36) {
+                    double conf_f = tot_f / (tot_f + 1.5);
+                    double dom_f = static_cast<double>(fast_top1_cnt[f_idx]) / tot_f;
+                    extra_toks[n_extra] = fast_top1_tok[f_idx];
+                    extra_boosts[n_extra] = 1.0 + gain * conf_f * dom_f;
+                    n_extra++;
+                }
+            };
+
             uint32_t h_roll = static_cast<uint32_t>(hist[0]) * 2654435761u;
+            query_fast_basin(h_roll, 2.4); // Online test-time bigram backaction
             int max_ord = std::min(N_gram_rg, t + 1);
             for (int ord = 2; ord <= max_ord; ++ord) {
                 h_roll = (h_roll * 1315423911u) ^ (static_cast<uint32_t>(hist[ord - 1]) * 2246822519u + static_cast<uint32_t>(ord));
                 if (ord >= 3) {
                     query_basin(static_cast<int>(h_roll & (NGRAM_BASINS - 1)), 1.35 * static_cast<double>(ord - 1));
+                    query_fast_basin(h_roll, 3.2 * static_cast<double>(ord - 1));
                     uint32_t h_moe1 = h_roll ^ (static_cast<uint32_t>(e1 + 1) * 0x9e3779b9u);
                     query_basin(static_cast<int>(h_moe1 & (NGRAM_BASINS - 1)), 1.65 * pi1 * static_cast<double>(ord - 1));
                     if (pi2 > 0.25) {
@@ -1041,7 +1081,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 int ev = ep_ring[(t - dt) & (EP_WIN - 1)];
                 if (ev < 0 || ev == u || p_uni[ev] >= 0.008) continue;
                 double w_rec = std::exp(-static_cast<double>(dt) / 24.0);
-                // Modulate episodic recall by SU(2) spinor overlap with slow discourse state
                 const Quat* evq = &word_spin[static_cast<size_t>(ev) * N_spin];
                 double spin_ov = 0.0;
                 for (int j = 0; j < N_spin; ++j) {
@@ -1079,14 +1118,14 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
             double out_tot = word_total_out[u];
             double base_conf = out_tot / (out_tot + 3.0);
-            double eff_ep   = (n_ep > 0) ? 0.095 : 0.0; // 9.5% probability mass allocated to episodic entity cache
+            double eff_ep   = (n_ep > 0) ? 0.095 : 0.0;
             double eff_lex  = ((0.76 + 0.18 * max_lock_coh) * base_conf) * (1.0 - eff_ep);
             double eff_quot = (1.0 - eff_lex - eff_ep) * 0.65;
             double eff_uni  = std::max(0.015, 1.0 - eff_lex - eff_quot - eff_ep);
 
             int n_cands = 0;
             double sum_raw_bg = 0.0;
-            std::array<bool, 28> extra_matched{};
+            std::array<bool, 36> extra_matched{};
 
             auto score_candidate = [&](int v, double base_w) {
                 const Quat* vq = &word_spin[static_cast<size_t>(v) * N_spin];
@@ -1215,6 +1254,26 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             if (higher == 0) t1_acc++;
             if (higher < 5) t5_acc++;
 
+            // ---------------------------------------------------------------
+            // UPGRADE #1: Uncertainty-Gated Closed-Loop Backaction (Post-Score)
+            // (PMADLean.Incompleteness: closed_loop_metric_backaction_fixed_point)
+            // ---------------------------------------------------------------
+            double eta_adapt = 0.03 * (1.0 - max_lock_coh);
+            if (eta_adapt > 1e-4) {
+                Quat* tgt_q = &word_spin[static_cast<size_t>(tgt) * N_spin];
+                for (int j = 0; j < N_spin; ++j) {
+                    tgt_q[j] = q_slerp_lin(tgt_q[j], composite_q[j], eta_adapt);
+                }
+            }
+            uint32_t h_upd = static_cast<uint32_t>(hist[0]) * 2654435761u;
+            record_fast_basin(static_cast<int>(h_upd & (FAST_BASINS - 1)), tgt);
+            for (int ord = 2; ord <= max_ord; ++ord) {
+                h_upd = (h_upd * 1315423911u) ^ (static_cast<uint32_t>(hist[ord - 1]) * 2246822519u + static_cast<uint32_t>(ord));
+                if (ord >= 3) {
+                    record_fast_basin(static_cast<int>(h_upd & (FAST_BASINS - 1)), tgt);
+                }
+            }
+
             // Push observed token u into the 64-token episodic ring buffer
             ep_ring[t & (EP_WIN - 1)] = u;
         }
@@ -1223,6 +1282,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         last_top1 = t1_acc;
         last_top5 = t5_acc;
     };
+
 
     auto t_inf0 = Clock::now();
     for (int it = 0; it < infer_iters; ++it) {

@@ -36,6 +36,23 @@ size_t vec_bytes(const std::vector<T>& v) {
     return v.capacity() * sizeof(T);
 }
 
+template <typename T>
+void write_vec(std::ofstream& out, const std::vector<T>& v) {
+    uint64_t n = static_cast<uint64_t>(v.size());
+    out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+    if (n > 0) out.write(reinterpret_cast<const char*>(v.data()), n * sizeof(T));
+}
+
+template <typename T>
+bool read_vec(std::ifstream& in, std::vector<T>& v) {
+    uint64_t n = 0;
+    if (!in.read(reinterpret_cast<char*>(&n), sizeof(n))) return false;
+    v.resize(static_cast<size_t>(n));
+    if (n > 0 && !in.read(reinterpret_cast<char*>(v.data()), n * sizeof(T))) return false;
+    return true;
+}
+
+
 // ===========================================================================
 // CORPUS LOADER / ZIPFIAN TOPIC-CLUSTERED WIKITEXT-103 STREAM GENERATOR
 // ===========================================================================
@@ -287,7 +304,8 @@ BenchResult bench_dense_large_vocab(int L, int V, int d, int train_epochs, int i
         }
     }
     auto t_trn1 = Clock::now();
-
+    
+  
     auto t_inf0 = Clock::now();
     for (int it = 0; it < infer_iters; ++it) {
         causal_forward(corp.test_tokens);
@@ -348,7 +366,8 @@ BenchResult bench_dense_large_vocab(int L, int V, int d, int train_epochs, int i
 // ===========================================================================
 
 BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, int N_osc, int infer_iters,
-                                             const TokenCorpus& corp) {
+                                             const TokenCorpus& corp, const std::string& state_mode = "",
+                                             const std::string& state_prefix = "") {
     (void)B_coarse;
     (void)B_fine;
     const int train_L = static_cast<int>(corp.train_tokens.size()) - 1;
@@ -589,11 +608,36 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         pi1 = w1 * inv_w;
         pi2 = w2 * inv_w;
     };
+    
+    bool loaded_ckpt = false;
+    std::vector<double> p_uni(V, 0.0);
+    
+    std::string ckpt_path = state_prefix.empty() ? "" : (state_prefix + "_v" + std::to_string(V) + ".pmad");
+    
+    if (state_mode == "--load" && !ckpt_path.empty()) {
+        std::ifstream fin(ckpt_path, std::ios::binary);
+        uint32_t magic = 0;
+        int file_V = 0, file_N_osc = 0;
+        if (fin.is_open() &&
+            fin.read(reinterpret_cast<char*>(&magic), sizeof(magic)) && magic == 0x504D4144u &&
+            fin.read(reinterpret_cast<char*>(&file_V), sizeof(file_V)) && file_V == V &&
+            fin.read(reinterpret_cast<char*>(&file_N_osc), sizeof(file_N_osc)) && file_N_osc == N_osc &&
+            read_vec(fin, word_spin) && read_vec(fin, expert_spin) &&
+            read_vec(fin, sideband_rot) && read_vec(fin, exp_sb_rot) && read_vec(fin, skip_sb_rot) &&
+            read_vec(fin, class_trans) && read_vec(fin, class_row_sum) &&
+            read_vec(fin, class_rep_tok) && read_vec(fin, class_rep_prob) &&
+            read_vec(fin, adj_row_ptr) && read_vec(fin, adj_tok) && read_vec(fin, adj_weight) &&
+            read_vec(fin, ng_tok) && read_vec(fin, ng_cnt) && read_vec(fin, ng_tot_cnt) &&
+            read_vec(fin, word_total_out) && read_vec(fin, word_class) && read_vec(fin, p_uni)) {
+            loaded_ckpt = true;
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 2A. LAYER 0 TRAINING + DECIMATED EMERGENT RG GYROSCOPE GIMBALS
     // -----------------------------------------------------------------------
     auto t_trn0 = Clock::now();
+    if (!loaded_ckpt) {
     {
         {
             const int HEAD_V = std::min(V, 8192);
@@ -985,12 +1029,31 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             }
         }
     } // sideband_sum freed here
+    }// checkpoint close
     auto t_trn1 = Clock::now();
-
-    double tot_uni = std::accumulate(unigram_counts.begin(), unigram_counts.end(), 0.0);
-    std::vector<double> p_uni(V);
-    for (int v = 0; v < V; ++v) p_uni[v] = unigram_counts[v] / tot_uni;
+    
+    if (!loaded_ckpt) {
+      double tot_uni = std::accumulate(unigram_counts.begin(), unigram_counts.end(), 0.0);
+      for (int v = 0; v < V; ++v) p_uni[v] = unigram_counts[v] / tot_uni;
+    }
     std::vector<double>().swap(unigram_counts);
+
+    if (state_mode == "--save" && !ckpt_path.empty() && !loaded_ckpt) {
+        std::ofstream fout(ckpt_path, std::ios::binary);
+        if (fout.is_open()) {
+            uint32_t magic = 0x504D4144u; // "PMAD"
+            fout.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+            fout.write(reinterpret_cast<const char*>(&V), sizeof(V));
+            fout.write(reinterpret_cast<const char*>(&N_osc), sizeof(N_osc));
+            write_vec(fout, word_spin); write_vec(fout, expert_spin);
+            write_vec(fout, sideband_rot); write_vec(fout, exp_sb_rot); write_vec(fout, skip_sb_rot);
+            write_vec(fout, class_trans); write_vec(fout, class_row_sum);
+            write_vec(fout, class_rep_tok); write_vec(fout, class_rep_prob);
+            write_vec(fout, adj_row_ptr); write_vec(fout, adj_tok); write_vec(fout, adj_weight);
+            write_vec(fout, ng_tok); write_vec(fout, ng_cnt); write_vec(fout, ng_tot_cnt);
+            write_vec(fout, word_total_out); write_vec(fout, word_class); write_vec(fout, p_uni);
+        }
+    }
 
     // -----------------------------------------------------------------------
     // 2B. CAUSAL INFERENCE WITH PURE GYROSCOPIC BACKACTION (NO HIER POLLUTION)
@@ -1056,8 +1119,14 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::array<int, 64> ep_ring{};
         ep_ring.fill(-1);
 
-        // 64-token Kuramoto Associative Induction Head Ring (stores past context spinors & tokens)
-        std::vector<Quat> ctx_ring(EP_WIN * N_spin, {1.0, 0.0, 0.0, 0.0});
+        // Auto-scaled power-of-2 Kuramoto Associative Induction Ring matching full test_L lookback
+        // (e.g., test_L = 1024 -> IND_WIN = 1024; test_L = 4096 -> IND_WIN = 4096)
+        int ind_win_calc = 512;
+        while (ind_win_calc < test_L) ind_win_calc <<= 1;
+        const int IND_WIN = ind_win_calc;
+        const double ind_decay_tau = std::max(160.0, 0.3125 * static_cast<double>(IND_WIN));
+        std::vector<int> ind_tok_ring(IND_WIN, -1);
+        std::vector<Quat> ctx_ring(IND_WIN * N_spin, {1.0, 0.0, 0.0, 0.0});
 
         const int MAX_EXTRA = 256;
         std::vector<int> cand_ids(K_attr + K_class_rep + MAX_EXTRA + 64);
@@ -1268,21 +1337,29 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             }
 
             // ---------------------------------------------------------------
-            // KURAMOTO ASSOCIATIVE INDUCTION HEAD ([A][B] ... [A] -> [B])
-            // Queries past 64 context spinors ctx_ring[t'] for phase lock with
+            // KURAMOTO ASSOCIATIVE INDUCTION HEAD (512-Token Window)
+            // Queries past 512 context spinors ctx_ring[t'] for phase lock with
             // composite_q[t] and transfers their realized successor x_{t'+1}
             // ---------------------------------------------------------------
-            std::array<int, 24> ind_toks{};
-            std::array<double, 24> ind_weights{};
+            std::array<int, 32> ind_toks{};
+            std::array<double, 32> ind_weights{};
             int n_ind = 0;
             double ind_sum_w = 0.0;
             double max_ind_res = 0.0;
-            for (int dt = 2; dt <= ep_lookback; ++dt) {
-                int slot_prev = (t - dt) & (EP_WIN - 1);
-                int slot_succ = (t - dt + 1) & (EP_WIN - 1);
-                int x_prev = ep_ring[slot_prev];
-                int x_succ = ep_ring[slot_succ];
+            int ind_lookback = std::min(t, IND_WIN - 1);
+            for (int dt = 2; dt <= ind_lookback; ++dt) {
+                int slot_prev = (t - dt) & (IND_WIN - 1);
+                int slot_succ = (t - dt + 1) & (IND_WIN - 1);
+                int x_prev = ind_tok_ring[slot_prev];
+                int x_succ = ind_tok_ring[slot_succ];
                 if (x_prev < 0 || x_succ < 0 || x_prev != u) continue;
+
+                // Check 2-token prefix match (x_{t'-1} == hist[1]) for sharp phrase induction
+                bool bigram_anchor = false;
+                if (t >= 1 && dt + 1 <= ind_lookback) {
+                    int slot_prev2 = (t - dt - 1) & (IND_WIN - 1);
+                    bigram_anchor = (ind_tok_ring[slot_prev2] == hist[1]);
+                }
 
                 const Quat* q_past = &ctx_ring[slot_prev * N_spin];
                 double ctx_ov = 0.0;
@@ -1291,9 +1368,10 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                                        composite_q[j].y * q_past[j].y + composite_q[j].z * q_past[j].z);
                 }
                 double r_ctx = ctx_ov * inv_Nspin;
-                double w_ind = 2.5 * std::exp(-static_cast<double>(dt) / 32.0) *
+                double prefix_gain = bigram_anchor ? 4.0 : 1.0;
+                double w_ind = prefix_gain * std::exp(-static_cast<double>(dt) / ind_decay_tau) *
                                std::exp(8.0 * (r_ctx - 0.5));
-                max_ind_res = std::max(max_ind_res, r_ctx);
+                max_ind_res = std::max(max_ind_res, r_ctx * (bigram_anchor ? 1.0 : 0.75));
 
                 bool found = false;
                 for (int i = 0; i < n_ind; ++i) {
@@ -1304,7 +1382,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                         break;
                     }
                 }
-                if (!found && n_ind < 24) {
+                if (!found && n_ind < 32) {
                     ind_toks[n_ind] = x_succ;
                     ind_weights[n_ind] = w_ind;
                     ind_sum_w += w_ind;
@@ -1325,7 +1403,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
             double out_tot = word_total_out[u];
             double base_conf = out_tot / (out_tot + 3.0);
-            double eff_ind  = (n_ind > 0) ? (0.06 * std::min(1.0, max_ind_res) * (1.0 - 0.7 * max_lock_coh)) : 0.0;
+            double eff_ind  = (n_ind > 0) ? (0.08 * std::min(1.0, max_ind_res) * (1.0 - 0.65 * max_lock_coh)) : 0.0;
             double eff_ep   = (n_ep > 0)  ? (0.095 * (1.0 - eff_ind)) : 0.0;
             double eff_lex  = ((0.76 + 0.18 * max_lock_coh) * base_conf) * (1.0 - eff_ep - eff_ind);
             double eff_quot = (1.0 - eff_lex - eff_ep - eff_ind) * 0.65;
@@ -1498,11 +1576,15 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             }
 
-            // Store observed token & its context spinor in the 64-token rings
-            int slot_now = t & (EP_WIN - 1);
-            ep_ring[slot_now] = u;
-            std::copy(composite_q.begin(), composite_q.end(), &ctx_ring[slot_now * N_spin]);
+            // Store observed token in 64-token episodic ring & 512-token induction ring
+            ep_ring[t & (EP_WIN - 1)] = u;
+            int ind_slot = t & (IND_WIN - 1);
+            ind_tok_ring[ind_slot] = u;
+            std::copy(composite_q.begin(), composite_q.end(), &ctx_ring[ind_slot * N_spin]);
+
         }
+        
+        
 
         last_nll = nll_acc;
         last_top1 = t1_acc;
@@ -1551,11 +1633,14 @@ std::string fmt_mb(size_t bytes) {
 
 int main(int argc, char** argv) {
     std::string corpus_path = (argc > 1) ? argv[1] : "";
-    const int L = 1024;
+    std::string state_mode   = (argc > 2) ? argv[2] : "";
+    std::string state_prefix = (argc > 3) ? argv[3] : "pmad_ckpt";
+
+    const int L = (argc > 4) ? std::max(64, std::atoi(argv[4])) : 1024;
     const int d = 128;
     const int N_osc = 128;
     const int dense_epochs = 1; // 10 epochs of full d x V dense LM-head backprop
-    const int infer_iters = 3;
+    const int infer_iters    = (state_mode == "--load") ? 1 : 3;
 
     struct VocabCfg {
         int V;
@@ -1597,7 +1682,8 @@ int main(int argc, char** argv) {
             std::cout << std::string(154, '-') << "\n";
         }
 
-        auto sp = bench_spiral_pmad_factored_vocab(cfg.V, cfg.B_c, cfg.B_f, N_osc, infer_iters, corp_pmad);
+        auto sp = bench_spiral_pmad_factored_vocab(cfg.V, cfg.B_c, cfg.B_f, N_osc, infer_iters, corp_pmad, state_mode, state_prefix);
+
 
         std::string factor_str = std::to_string(cfg.B_c) + "x" + std::to_string(cfg.B_f);
         std::string acc_str = std::to_string(static_cast<int>(std::round(sp.top1_acc_pct))) + "% / " +

@@ -1337,15 +1337,18 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             }
 
             // ---------------------------------------------------------------
-            // KURAMOTO ASSOCIATIVE INDUCTION HEAD (512-Token Window)
-            // Queries past 512 context spinors ctx_ring[t'] for phase lock with
-            // composite_q[t] and transfers their realized successor x_{t'+1}
+            // KURAMOTO ASSOCIATIVE INDUCTION HEAD (Dynamic MAX_IND_GRAM Prefix Lock)
+            // Change MAX_IND_GRAM (1..16) to compile in any n-gram induction depth;
+            // prefix gain scales geometrically (4^(k-1)) and mixture confidence
+            // saturates smoothly via RG participation ratio toward 0.72.
             // ---------------------------------------------------------------
+            constexpr int MAX_IND_GRAM = 16; // Compile-time induction prefix order (1..16)
             std::array<int, 32> ind_toks{};
             std::array<double, 32> ind_weights{};
             int n_ind = 0;
             double ind_sum_w = 0.0;
             double max_ind_res = 0.0;
+            int best_prefix_len = 0;
             int ind_lookback = std::min(t, IND_WIN - 1);
             for (int dt = 2; dt <= ind_lookback; ++dt) {
                 int slot_prev = (t - dt) & (IND_WIN - 1);
@@ -1354,12 +1357,14 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 int x_succ = ind_tok_ring[slot_succ];
                 if (x_prev < 0 || x_succ < 0 || x_prev != u) continue;
 
-                // Check 2-token prefix match (x_{t'-1} == hist[1]) for sharp phrase induction
-                bool bigram_anchor = false;
-                if (t >= 1 && dt + 1 <= ind_lookback) {
-                    int slot_prev2 = (t - dt - 1) & (IND_WIN - 1);
-                    bigram_anchor = (ind_tok_ring[slot_prev2] == hist[1]);
+                // Dynamic backward prefix match up to MAX_IND_GRAM
+                int prefix_len = 1;
+                int max_k = std::min({MAX_IND_GRAM, t + 1, ind_lookback - dt + 1});
+                while (prefix_len < max_k &&
+                       ind_tok_ring[(t - dt - prefix_len) & (IND_WIN - 1)] == hist[prefix_len]) {
+                    prefix_len++;
                 }
+                best_prefix_len = std::max(best_prefix_len, prefix_len);
 
                 const Quat* q_past = &ctx_ring[slot_prev * N_spin];
                 double ctx_ov = 0.0;
@@ -1368,10 +1373,11 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                                        composite_q[j].y * q_past[j].y + composite_q[j].z * q_past[j].z);
                 }
                 double r_ctx = ctx_ov * inv_Nspin;
-                double prefix_gain = bigram_anchor ? 4.0 : 1.0;
-                double w_ind = prefix_gain * std::exp(-static_cast<double>(dt) / ind_decay_tau) *
+                double prefix_mult = std::ldexp(1.0, 2 * (prefix_len - 1)); // 4^(prefix_len - 1): 1, 4, 16, 64, 256...
+                double prefix_conf = (prefix_len >= 2) ? 1.0 : 0.75;
+                double w_ind = prefix_mult * std::exp(-static_cast<double>(dt) / ind_decay_tau) *
                                std::exp(8.0 * (r_ctx - 0.5));
-                max_ind_res = std::max(max_ind_res, r_ctx * (bigram_anchor ? 1.0 : 0.75));
+                max_ind_res = std::max(max_ind_res, r_ctx * prefix_conf);
 
                 bool found = false;
                 for (int i = 0; i < n_ind; ++i) {
@@ -1403,7 +1409,17 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
             double out_tot = word_total_out[u];
             double base_conf = out_tot / (out_tot + 3.0);
-            double eff_ind  = (n_ind > 0) ? (0.08 * std::min(1.0, max_ind_res) * (1.0 - 0.65 * max_lock_coh)) : 0.0;
+            // Smooth RG saturation curve for dynamic prefix order:
+            // k=1 -> 0.06, k=2 -> 0.11, k=3 -> 0.27, k=4 -> 0.44, k=6 -> 0.61, k=8 -> 0.67 -> asymptote 0.74
+            double ind_cap = 0.0;
+            if (best_prefix_len == 1) {
+                ind_cap = 0.06;
+            } else if (best_prefix_len >= 2) {
+                double k_sh = static_cast<double>(best_prefix_len - 1);
+                ind_cap = 0.74 * (k_sh * k_sh) / (k_sh * k_sh + 6.0);
+            }
+            double ind_lock_discount = (best_prefix_len >= 3) ? (1.0 - 0.25 * max_lock_coh) : (1.0 - 0.65 * max_lock_coh);
+            double eff_ind  = (n_ind > 0) ? (ind_cap * std::min(1.0, max_ind_res) * ind_lock_discount) : 0.0;
             double eff_ep   = (n_ep > 0)  ? (0.095 * (1.0 - eff_ind)) : 0.0;
             double eff_lex  = ((0.76 + 0.18 * max_lock_coh) * base_conf) * (1.0 - eff_ep - eff_ind);
             double eff_quot = (1.0 - eff_lex - eff_ep - eff_ind) * 0.65;

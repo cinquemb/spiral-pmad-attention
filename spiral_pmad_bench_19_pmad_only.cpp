@@ -1424,7 +1424,8 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             double eff_ep   = (n_ep > 0)  ? (0.095 * (1.0 - eff_ind)) : 0.0;
             double eff_lex  = ((0.76 + 0.18 * max_lock_coh) * base_conf) * (1.0 - eff_ep - eff_ind);
             double eff_quot = (1.0 - eff_lex - eff_ep - eff_ind) * 0.65;
-            double eff_uni  = std::max(0.015, 1.0 - eff_lex - eff_quot - eff_ep - eff_ind);
+            double uni_floor = (eff_ind > 0.35) ? 0.002 : 0.015;
+            double eff_uni   = std::max(uni_floor, 1.0 - eff_lex - eff_quot - eff_ep - eff_ind);
 
             int n_cands = 0;
             double sum_raw_bg = 0.0;

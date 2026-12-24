@@ -1494,6 +1494,75 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             }
 
             int n_lex_cands = n_cands;
+
+            // ---------------------------------------------------------------
+            // 2-STEP COUNTERFACTUAL LOOKAHEAD SPINOR ROLLOUT (Top-12 Micro-Beam)
+            // Virtually steps fast_q & slow_q forward through top-12 candidates v
+            // and scores counterfactual consistency with slow_q, LIFO stack, and
+            // 2-step successor spinor q_{w*(v)}.
+            // ---------------------------------------------------------------
+            if (n_lex_cands > 1) {
+                std::array<int, 12> top_idx{};
+                int n_top = std::min(12, n_lex_cands);
+                for (int m = 0; m < n_top; ++m) {
+                    int best_k = -1;
+                    double best_val = -1.0;
+                    for (int k = 0; k < n_lex_cands; ++k) {
+                        bool used = false;
+                        for (int prev = 0; prev < m; ++prev) if (top_idx[prev] == k) { used = true; break; }
+                        if (!used && cand_probs[k] > best_val) {
+                            best_val = cand_probs[k];
+                            best_k = k;
+                        }
+                    }
+                    top_idx[m] = best_k;
+                }
+
+                const double beta_look = 1.15;
+                const Quat* active_stk = (stack_depth > 0) ? &stack_spin[stack_depth * N_spin] : nullptr;
+
+                for (int m = 0; m < n_top; ++m) {
+                    int k = top_idx[m];
+                    if (k < 0) continue;
+                    int v_cand = cand_ids[k];
+                    const Quat* vq = &word_spin[static_cast<size_t>(v_cand) * N_spin];
+
+                    uint32_t vb = adj_row_ptr[v_cand];
+                    uint32_t ve = adj_row_ptr[v_cand + 1];
+                    int w_next = (vb < ve) ? adj_tok[vb] : -1;
+                    const Quat* wq = (w_next >= 0) ? &word_spin[static_cast<size_t>(w_next) * N_spin] : nullptr;
+
+                    double coh_slow = 0.0;
+                    double coh_stk  = 0.0;
+                    double coh_step2 = 0.0;
+                    for (int j = 0; j < N_spin; ++j) {
+                        Quat vf = q_slerp_lin(q_mul(vq[j], fast_q[j]), vq[j], 1.0 - a_fast);
+                        Quat vs = q_slerp_lin(slow_q[j], q_mul(vq[j], slow_q[j]), 1.0 - a_slow);
+                        Quat vc = q_slerp_lin(vf, vs, mix_slow);
+
+                        coh_slow += std::abs(vc.w * slow_q[j].w + vc.x * slow_q[j].x +
+                                             vc.y * slow_q[j].y + vc.z * slow_q[j].z);
+                        if (active_stk) {
+                            coh_stk += std::abs(vc.w * active_stk[j].w + vc.x * active_stk[j].x +
+                                                vc.y * active_stk[j].y + vc.z * active_stk[j].z);
+                        }
+                        if (wq) {
+                            coh_step2 += std::abs(vc.w * wq[j].w + vc.x * wq[j].x +
+                                                  vc.y * wq[j].y + vc.z * wq[j].z);
+                        }
+                    }
+
+                    double look_score = 0.45 * (coh_slow * inv_Nspin) +
+                                        (active_stk ? 0.25 * (coh_stk * inv_Nspin) : 0.0) +
+                                        (wq ? 0.30 * (coh_step2 * inv_Nspin) : 0.0);
+
+                    double old_w = cand_probs[k];
+                    double new_w = old_w * std::exp(beta_look * look_score);
+                    cand_probs[k] = new_w;
+                    sum_raw_bg += (new_w - old_w);
+                }
+            }
+
             for (int i = 0; i < n_ind; ++i) {
                 int iv = ind_toks[i];
                 bool already = false;
@@ -1533,6 +1602,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
                 return 0.0;
             };
+
 
             auto get_ind_prob = [&](int v) -> double {
                 if (ind_sum_w <= 0.0) return 0.0;

@@ -15,6 +15,8 @@ Usage:
 import argparse
 import json
 import subprocess
+import tempfile
+import os
 
 class TokenizerWrapper:
     def __init__(self, spec: str, vocab_cap: int = 0):
@@ -125,6 +127,75 @@ def main():
                         res = send_cmd(proc, f"LEARN {active_cart} " + id_str)
                     print(f"[learned {len(ids)} tokens (6x reinforced) into '{active_cart}': {res.get('status')}]")
                 continue
+            if user_input.startswith("/prove "):
+                thm_header = user_input.split(None, 1)[1].strip()
+                if not thm_header.endswith("by"):
+                    thm_header = thm_header.rstrip(":= ") + " := by"
+                prompt_ids = tok.encode(thm_header + "\n  ")
+
+                res = send_cmd(proc, f"BEAMS {max_new} {temp} " + " ".join(map(str, prompt_ids)))
+                cand_beams = res.get("beams") or []
+                candidates = []
+                for b_ids in cand_beams:
+                    tactic_text = tok.decode(b_ids)
+                    for stop_kw in ["\ntheorem ", "\nlemma ", "\ndef ", "\n/--", "\nend ", "\nsection "]:
+                        pos = tactic_text.find(stop_kw)
+                        if pos != -1:
+                            tactic_text = tactic_text[:pos]
+                    tactic_text = tactic_text.strip()
+                    if tactic_text and "sorry" not in tactic_text and "axiom " not in tactic_text:
+                        candidates.append(tactic_text)
+                for atomic_tac in ["simp", "ring", "linarith", "norm_num", "omega"]:
+                    if atomic_tac not in candidates:
+                        candidates.append(atomic_tac)
+
+                lean_dir = "../PMAD-lean" if os.path.isdir("../PMAD-lean") else "."
+                verified_proof = None
+                last_err = ""
+
+                for idx, tactic_text in enumerate(candidates, 1):
+                    header_imp = (
+                        "import PMADLean.Dynamics\nopen PMADLean\n\n"
+                        if any(k in thm_header for k in ["Pmad", "PMAD", "Kuramoto", "Attractor", "Trajectory", "Ubiquitous"])
+                        else "import Mathlib.Tactic\n\n"
+                    )
+                    full_lean = f"{header_imp}{thm_header}\n  {tactic_text}\n"
+                    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
+                        tf.write(full_lean)
+                        tmp_path = tf.name
+                    try:
+                        chk = subprocess.run(
+                            ["lake", "env", "lean", os.path.basename(tmp_path)],
+                            cwd=lean_dir,
+                            capture_output=True,
+                            text=True,
+                            timeout=90,
+                        )
+                        if chk.returncode == 0:
+                            verified_proof = tactic_text
+                            print(f"[prove] VERIFIED on candidate #{idx} via lake env lean!")
+                            print(f"```lean\n{thm_header}\n  {verified_proof}\n```")
+                            qa_verified = f"User: Prove {thm_header}\nAssistant: {thm_header}\n  {verified_proof}\n\n"
+                            v_ids = tok.encode(qa_verified)
+                            if len(v_ids) >= 8:
+                                send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, v_ids)))
+                                print(f"[prove] Self-learned verified proof ({len(v_ids)} tokens) into '{active_cart}'!")
+                            break
+                        else:
+                            err_lines = (chk.stdout + "\n" + chk.stderr).strip().splitlines()[:3]
+                            last_err = " | ".join(err_lines)
+                    except subprocess.TimeoutExpired:
+                        last_err = "lake env lean timed out (90s)"
+                    finally:
+                        if os.path.exists(tmp_path):
+                            os.remove(tmp_path)
+
+                if not verified_proof:
+                    print(f"[prove] No candidate passed Lean 4 verifier yet. Top PMAD beam:\n  {candidates[0] if candidates else ''}")
+                    if last_err:
+                        print(f"[lean diagnostic] {last_err}")
+                continue
+
 
 
             turn_text = user_input if args.raw else f"User: {user_input}\nAssistant:"

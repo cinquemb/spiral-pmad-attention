@@ -180,6 +180,62 @@ struct PMADCartridge {
         std::vector<int> tokens;     // Realized token sequence of the episode
     };
     std::vector<AssociativeEpisode> episode_bank;
+    
+        // Inverted index: rare content token -> list of episode indices in episode_bank
+    std::unordered_map<int, std::vector<uint32_t>> tok_to_episodes;
+
+    void rebuild_episode_index() {
+        tok_to_episodes.clear();
+        for (uint32_t p = 0; p < static_cast<uint32_t>(episode_bank.size()); ++p) {
+            const auto& toks = episode_bank[p].tokens;
+            // Index unique content tokens (p_uni <= 0.012) in this episode
+            std::vector<int> seen;
+            seen.reserve(toks.size());
+            for (int t : toks) {
+                if (t >= 0 && t < V && p_uni[t] <= 0.012) {
+                    if (std::find(seen.begin(), seen.end(), t) == seen.end()) {
+                        seen.push_back(t);
+                        tok_to_episodes[t].push_back(p);
+                    }
+                }
+            }
+        }
+    }
+
+    // Returns top-K candidate episode indices sharing rare content tokens with `q_chain`
+    std::vector<uint32_t> candidate_episodes(const std::vector<int>& q_chain, size_t max_cands = 96) const {
+        std::vector<uint32_t> out;
+        if (episode_bank.empty()) return out;
+        if (tok_to_episodes.empty() || q_chain.empty()) {
+            size_t lim = std::min(max_cands, episode_bank.size());
+            out.reserve(lim);
+            for (uint32_t p = 0; p < static_cast<uint32_t>(lim); ++p) out.push_back(p);
+            return out;
+        }
+        std::unordered_map<uint32_t, int> hit_counts;
+        for (int qt : q_chain) {
+            auto it = tok_to_episodes.find(qt);
+            if (it == tok_to_episodes.end()) continue;
+            for (uint32_t ep_id : it->second) {
+                hit_counts[ep_id]++;
+            }
+        }
+        if (hit_counts.empty()) {
+            size_t lim = std::min(max_cands, episode_bank.size());
+            out.reserve(lim);
+            for (uint32_t p = 0; p < static_cast<uint32_t>(lim); ++p) out.push_back(p);
+            return out;
+        }
+        std::vector<std::pair<int, uint32_t>> ranked;
+        ranked.reserve(hit_counts.size());
+        for (const auto& kv : hit_counts) ranked.push_back({kv.second, kv.first});
+        size_t keep = std::min(max_cands, ranked.size());
+        std::partial_sort(ranked.begin(), ranked.begin() + keep, ranked.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        out.reserve(keep);
+        for (size_t i = 0; i < keep; ++i) out.push_back(ranked[i].second);
+        return out;
+    }
 
 
 
@@ -377,6 +433,7 @@ struct PMADCartridge {
         K_top = static_cast<int>(class_row_sum.size());
         name = label.empty() ? path : label;
         rebuild_hub_roles();
+
         episode_bank.clear();
         uint32_t ep_magic = 0;
         uint64_t n_ep = 0;
@@ -387,7 +444,7 @@ struct PMADCartridge {
                read_vec(fin, episode_bank[i].tokens);
            }
         }
-
+        rebuild_episode_index();
         return true;
     }
 
@@ -787,8 +844,7 @@ struct PMADCartridge {
         
         
         if (tokens.size() >= 8 && tokens.size() <= 512) {
-            // Find the second ':' (the end of "User: ...\nAssistant:") so ep.tokens holds ONLY the answer
-            int colon_tok = tokens[1]; // tokens[0]="User", tokens[1]=":"
+            int colon_tok = tokens[1];
             size_t ans_start = std::min<size_t>(12, tokens.size() / 3);
             for (size_t i = 2; i + 1 < tokens.size(); ++i) {
                 if (tokens[i] == colon_tok) { ans_start = i + 1; break; }
@@ -799,16 +855,29 @@ struct PMADCartridge {
             for (size_t i = ans_start; i < tokens.size(); ++i) {
                 ep.tokens.push_back(std::max(0, std::min(V - 1, tokens[i])));
             }
-            episode_bank.push_back(std::move(ep));
-            if (episode_bank.size() > 2048) {
+            if (episode_bank.size() >= 16384) {
                 episode_bank.erase(episode_bank.begin());
+                episode_bank.push_back(std::move(ep));
+                rebuild_episode_index();
+            } else {
+                uint32_t new_id = static_cast<uint32_t>(episode_bank.size());
+                episode_bank.push_back(std::move(ep));
+                std::vector<int> seen;
+                for (int t : episode_bank.back().tokens) {
+                    if (t >= 0 && t < V && p_uni[t] <= 0.012 &&
+                        std::find(seen.begin(), seen.end(), t) == seen.end()) {
+                        seen.push_back(t);
+                        tok_to_episodes[t].push_back(new_id);
+                    }
+                }
             }
         }
 
 
-        flush_online_to_csr(128);
-        rebuild_quotient_classes();
-        rebuild_hub_roles();
+
+        //flush_online_to_csr(128);
+        //rebuild_quotient_classes();
+        //rebuild_hub_roles();
     }
 
 

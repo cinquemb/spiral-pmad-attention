@@ -25,6 +25,7 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <cstdio>
 
 #include "spiral_pmad_engine.hpp"
 
@@ -129,11 +130,19 @@ int main(int argc, char** argv) {
             std::string name, path;
             iss >> name >> path;
             auto it = cartridges.find(name);
-            if (it != cartridges.end() && it->second->save_pmad(path)) {
-                std::cout << "{\"status\":\"ok\",\"cmd\":\"SAVE\",\"path\":\"" << path << "\"}\n" << std::flush;
+            if (it != cartridges.end()) {
+                it->second->flush_online_to_csr(128);
+                it->second->rebuild_quotient_classes();
+                it->second->rebuild_hub_roles();
+                if (it->second->save_pmad(path)) {
+                    std::cout << "{\"status\":\"ok\",\"cmd\":\"SAVE\",\"path\":\"" << path << "\"}\n" << std::flush;
+                } else {
+                    std::cout << "{\"status\":\"error\",\"msg\":\"save failed\"}\n" << std::flush;
+                }
             } else {
-                std::cout << "{\"status\":\"error\",\"msg\":\"save failed\"}\n" << std::flush;
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
             }
+
         } else if (cmd == "SCORE") {
             std::string name;
             iss >> name;
@@ -178,7 +187,7 @@ int main(int argc, char** argv) {
                       << "{\"status\":\"ok\",\"cmd\":\"SCORE\",\"ppl\":" << std::exp(nll / eval_n)
                       << ",\"top1_pct\":" << (100.0 * t1 / eval_n)
                       << ",\"top5_pct\":" << (100.0 * t5 / eval_n) << "}\n" << std::flush;
-        } else if (cmd == "PREDICT") {
+        } else if (cmd == "PREDICT" || cmd == "BEAMS") {
             int max_new = 32;
             double temp = 0.7;
             iss >> max_new >> temp;
@@ -254,12 +263,15 @@ int main(int argc, char** argv) {
                     const double inv_N = 1.0 / static_cast<double>(N_sp);
                     std::vector<int> q_chain;
                     std::vector<pmad::Quat> phi_q = cart.compute_cue_spinor(anchored_ctx.data(), anchored_ctx.size(), &q_chain);
-                    const size_t P = cart.episode_bank.size();
-                    std::vector<double> ep_scores(P, 0.0), pi_p(P, 0.0);
+                    std::vector<uint32_t> cand_eps = cart.candidate_episodes(q_chain, 96);
+                    const size_t C_sz = cand_eps.size();
+                    if (C_sz == 0) continue;
 
-                    // Symmetric F1 subword-chain overlap against episode's declaration name (stops at first '(' / '{' / '[' / ':')
-                    std::vector<double> chain_scores(P, 0.0);
-                    for (size_t p = 0; p < P; ++p) {
+                    std::vector<double> ep_scores(C_sz, 0.0), pi_p(C_sz, 0.0), chain_scores(C_sz, 0.0);
+
+                    // Symmetric F1 subword-chain overlap against episode's declaration header
+                    for (size_t ci = 0; ci < C_sz; ++ci) {
+                        uint32_t p = cand_eps[ci];
                         const auto& ep_toks = cart.episode_bank[p].tokens;
                         size_t header_end = std::min<size_t>(16, ep_toks.size());
                         size_t ep_header_cnt = 0;
@@ -281,14 +293,15 @@ int main(int argc, char** argv) {
                             }
                         }
                         double denom = static_cast<double>(q_chain.size() + std::max<size_t>(1, ep_header_cnt));
-                        chain_scores[p] = (best_run > 0) ? (2.0 * static_cast<double>(best_run) / denom) : 0.0;
+                        chain_scores[ci] = (best_run > 0) ? (2.0 * static_cast<double>(best_run) / denom) : 0.0;
                     }
 
-                    // 8 fast annealed relaxation steps on the anchored rolling spinor
+                    // 8 fast annealed relaxation steps over top-96 candidate attractors (<1.5 ms)
                     double beta = 28.0;
                     for (int rstep = 0; rstep < 8; ++rstep) {
                         double max_s = -1e30;
-                        for (size_t p = 0; p < P; ++p) {
+                        for (size_t ci = 0; ci < C_sz; ++ci) {
+                            uint32_t p = cand_eps[ci];
                             const auto& attr = cart.episode_bank[p].attr_spin;
                             if (static_cast<int>(attr.size()) < N_sp) continue;
                             double zr[4] = {0.0, 0.0, 0.0, 0.0};
@@ -312,19 +325,19 @@ int main(int argc, char** argv) {
                                 double im = zi[h] * inv_N;
                                 sp += harm_w[h] * (re * re + im * im);
                             }
-                            ep_scores[p] = 0.25 * sp + 0.75 * chain_scores[p];
-                            max_s = std::max(max_s, ep_scores[p]);
+                            ep_scores[ci] = 0.25 * sp + 0.75 * chain_scores[ci];
+                            max_s = std::max(max_s, ep_scores[ci]);
                         }
                         double pi_sum = 0.0;
-                        for (size_t p = 0; p < P; ++p) {
-                            pi_p[p] = std::exp(std::min(40.0, beta * (ep_scores[p] - max_s)));
-                            pi_sum += pi_p[p];
+                        for (size_t ci = 0; ci < C_sz; ++ci) {
+                            pi_p[ci] = std::exp(std::min(40.0, beta * (ep_scores[ci] - max_s)));
+                            pi_sum += pi_p[ci];
                         }
-                        for (size_t p = 0; p < P; ++p) pi_p[p] /= std::max(1e-12, pi_sum);
-                        for (size_t p = 0; p < P; ++p) {
-                            if (pi_p[p] < 0.05) continue;
-                            const auto& attr = cart.episode_bank[p].attr_spin;
-                            double step_alpha = std::min(0.45, 0.25 * pi_p[p]);
+                        for (size_t ci = 0; ci < C_sz; ++ci) pi_p[ci] /= std::max(1e-12, pi_sum);
+                        for (size_t ci = 0; ci < C_sz; ++ci) {
+                            if (pi_p[ci] < 0.05) continue;
+                            const auto& attr = cart.episode_bank[cand_eps[ci]].attr_spin;
+                            double step_alpha = std::min(0.45, 0.25 * pi_p[ci]);
                             for (int j = 0; j < N_sp; ++j) {
                                 phi_q[j] = pmad::q_slerp_lin(phi_q[j], attr[j], step_alpha);
                             }
@@ -333,14 +346,14 @@ int main(int argc, char** argv) {
                     }
 
                     // Causal Left-to-Right Order Alignment
-                    for (size_t p = 0; p < P; ++p) {
-                        if (pi_p[p] < 0.12) continue;
-                        const auto& toks = cart.episode_bank[p].tokens;
+                    for (size_t ci = 0; ci < C_sz; ++ci) {
+                        if (pi_p[ci] < 0.12) continue;
+                        const auto& toks = cart.episode_bank[cand_eps[ci]].tokens;
                         if (toks.empty()) continue;
 
                         if (step_idx == 0) {
-                            scores_out[toks[0]] += w_cart * pi_p[p] * 35.0;
-                            if (toks.size() > 1) scores_out[toks[1]] += w_cart * pi_p[p] * 12.0;
+                            scores_out[toks[0]] += w_cart * pi_p[ci] * 35.0;
+                            if (toks.size() > 1) scores_out[toks[1]] += w_cart * pi_p[ci] * 12.0;
                             continue;
                         }
 
@@ -367,10 +380,11 @@ int main(int argc, char** argv) {
                         }
 
                         double order_boost = (best_suffix_len > 0) ? (15.0 * best_align_score) : 6.0;
-                        scores_out[toks[best_next_idx]] += w_cart * pi_p[p] * order_boost;
+                        scores_out[toks[best_next_idx]] += w_cart * pi_p[ci] * order_boost;
                     }
                 }
             };
+
 
 
             // 4-Beam Search over value-semantic SessionState maps
@@ -481,12 +495,28 @@ int main(int argc, char** argv) {
 
             const std::vector<int>& generated = beams.empty() ? std::vector<int>{} : beams[0].tokens;
 
-            std::cout << "{\"status\":\"ok\",\"cmd\":\"PREDICT\",\"generated\":[";
-            for (size_t i = 0; i < generated.size(); ++i) {
-                if (i > 0) std::cout << ",";
-                std::cout << generated[i];
+            if (cmd == "BEAMS") {
+                std::cout << "{\"status\":\"ok\",\"cmd\":\"BEAMS\",\"beams\":[";
+                for (size_t b = 0; b < beams.size(); ++b) {
+                    if (b > 0) std::cout << ",";
+                    std::cout << "[";
+                    for (size_t i = 0; i < beams[b].tokens.size(); ++i) {
+                        if (i > 0) std::cout << ",";
+                        std::cout << beams[b].tokens[i];
+                    }
+                    std::cout << "]";
+                }
+                std::cout << "]}\n" << std::flush;
+            } else {
+                const std::vector<int>& generated = beams.empty() ? std::vector<int>{} : beams[0].tokens;
+                std::cout << "{\"status\":\"ok\",\"cmd\":\"PREDICT\",\"generated\":[";
+                for (size_t i = 0; i < generated.size(); ++i) {
+                    if (i > 0) std::cout << ",";
+                    std::cout << generated[i];
+                }
+                std::cout << "]}\n" << std::flush;
             }
-            std::cout << "]}\n" << std::flush;
+
         }
 
  else {

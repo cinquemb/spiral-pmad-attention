@@ -237,6 +237,7 @@ int main(int argc, char** argv) {
                 sum_w += w;
             }
             for (auto& kv : cart_weight) kv.second /= std::max(1e-12, sum_w);
+            bool episode_completed = false;
 
             // Helper: Dynamic Rolling-Context Phase-Annealed Attractor Retrieval
             // with Monotonic Causal Order Phase Cursor (prevents jumping backward or skipping ahead)
@@ -273,7 +274,7 @@ int main(int argc, char** argv) {
                     for (size_t ci = 0; ci < C_sz; ++ci) {
                         uint32_t p = cand_eps[ci];
                         const auto& ep_toks = cart.episode_bank[p].tokens;
-                        size_t header_end = std::min<size_t>(16, ep_toks.size());
+                        size_t header_end = std::min<size_t>(32, ep_toks.size());
                         size_t ep_header_cnt = 0;
                         for (size_t ei = 0; ei < header_end; ++ei) {
                             int et = ep_toks[ei];
@@ -380,6 +381,10 @@ int main(int argc, char** argv) {
                         }
 
                         double order_boost = (best_suffix_len > 0) ? (15.0 * best_align_score) : 6.0;
+                        if (pi_p[ci] >= 0.45 && (best_next_idx >= toks.size() - 1 || step_idx >= static_cast<int>(toks.size()))) {
+                            episode_completed = true;
+                        }
+
                         scores_out[toks[best_next_idx]] += w_cart * pi_p[ci] * order_boost;
                     }
                 }
@@ -406,6 +411,7 @@ int main(int argc, char** argv) {
 
             std::unordered_map<int, double> pooled_scores;
             for (int step = 0; step < max_new; ++step) {
+                episode_completed = false;
                 std::vector<Beam> next_beams;
                 next_beams.reserve(beams.size() * BRANCH_K);
 
@@ -491,6 +497,40 @@ int main(int argc, char** argv) {
                                   [](const Beam& a, const Beam& b) { return a.score > b.score; });
                 next_beams.resize(keep_beams);
                 beams = std::move(next_beams);
+                if (episode_completed) break;
+
+                
+                // Information-density cutoff: halt & trim when trailing 12 tokens
+                // collapse into low-entropy whitespace/punctuation filler
+                if (!beams.empty() && beams[0].tokens.size() >= 12) {
+                    const auto& bt = beams[0].tokens;
+                    const auto& ref_cart = *cartridges.begin()->second;
+                    const size_t W = 12;
+                    size_t start_w = bt.size() - W;
+                    int uniq_cnt = 0;
+                    int content_cnt = 0;
+                    for (size_t i = start_w; i < bt.size(); ++i) {
+                        int tid = bt[i];
+                        bool seen = false;
+                        for (size_t j = start_w; j < i; ++j) {
+                            if (bt[j] == tid) { seen = true; break; }
+                        }
+                        if (!seen) uniq_cnt++;
+                        if (tid >= 0 && tid < ref_cart.V && ref_cart.p_uni[tid] <= 0.012) {
+                            content_cnt++;
+                        }
+                    }
+                    if (uniq_cnt <= 3 || content_cnt == 0) {
+                        // Trim trailing non-content filler tokens back to last real content token
+                        while (!beams[0].tokens.empty()) {
+                            int tail_id = beams[0].tokens.back();
+                            if (tail_id >= 0 && tail_id < ref_cart.V && ref_cart.p_uni[tail_id] <= 0.012) break;
+                            beams[0].tokens.pop_back();
+                        }
+                        break;
+                    }
+                }
+
             }
 
             const std::vector<int>& generated = beams.empty() ? std::vector<int>{} : beams[0].tokens;

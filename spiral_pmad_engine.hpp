@@ -843,7 +843,7 @@ struct PMADCartridge {
         }
         
         
-        if (tokens.size() >= 8 && tokens.size() <= 512) {
+        if (tokens.size() >= 8 && tokens.size() <= 2048) {
             int colon_tok = tokens[1];
             size_t ans_start = std::min<size_t>(12, tokens.size() / 3);
             for (size_t i = 2; i + 1 < tokens.size(); ++i) {

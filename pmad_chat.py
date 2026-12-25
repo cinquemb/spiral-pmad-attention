@@ -17,6 +17,7 @@ import json
 import subprocess
 import tempfile
 import os
+import re
 
 class TokenizerWrapper:
     def __init__(self, spec: str, vocab_cap: int = 0):
@@ -84,7 +85,8 @@ def main():
     temp = args.temp
     chat_history_ids: list[int] = []
 
-    print("\nCommands: /use <cart>, /learn <text>, /save <path>, /reset, /temp <val>, /tokens <n>, /list, /quit\n")
+    print("\nCommands: /prove <thm>, /fix <file.lean>, /use <cart>, /learn <text>, /save <path>, /reset, /temp <val>, /tokens <n>, /list, /quit\n")
+
 
     try:
         while True:
@@ -194,6 +196,79 @@ def main():
                     print(f"[prove] No candidate passed Lean 4 verifier yet. Top PMAD beam:\n  {candidates[0] if candidates else ''}")
                     if last_err:
                         print(f"[lean diagnostic] {last_err}")
+                continue
+            if user_input.startswith("/fix "):
+                rel_file = user_input.split(None, 1)[1].strip()
+                lean_dir = "../PMAD-lean" if os.path.isdir("../PMAD-lean") else "."
+                target_path = rel_file if os.path.isfile(rel_file) else os.path.join(lean_dir, rel_file)
+                if not os.path.isfile(target_path):
+                    print(f"[fix] File not found: {target_path}")
+                    continue
+
+                with open(target_path, "r", encoding="utf-8") as f:
+                    orig_lines = f.readlines()
+
+                print(f"[fix] Checking {target_path} with lake env lean...")
+                diag = subprocess.run(
+                    ["lake", "env", "lean", os.path.relpath(target_path, lean_dir)],
+                    cwd=lean_dir, capture_output=True, text=True, timeout=90,
+                )
+                if diag.returncode == 0 and "sorry" not in "".join(orig_lines):
+                    print("[fix] File already compiles cleanly with zero errors and no sorry!")
+                    continue
+
+                err_line = len(orig_lines)
+                err_msg = ""
+                for ln in (diag.stdout + "\n" + diag.stderr).splitlines():
+                    m = re.search(r":(\d+):(\d+):\s*error:\s*(.*)", ln)
+                    if m:
+                        err_line = int(m.group(1))
+                        err_msg = m.group(3).strip()
+                        break
+                for idx_l, txt_l in enumerate(orig_lines, 1):
+                    if "sorry" in txt_l and idx_l < err_line:
+                        err_line = idx_l
+                        err_msg = "sorry placeholder"
+                        break
+
+                print(f"[fix] First issue at line {err_line}: {err_msg or 'incomplete proof'}")
+                prefix_text = "".join(orig_lines[: max(1, err_line - 1)]).rstrip() + "\n  "
+                tail_context = "".join(orig_lines[max(0, err_line - 28) : max(1, err_line - 1)])
+                prompt_ids = tok.encode(tail_context.rstrip() + "\n  ")
+                res = send_cmd(proc, f"BEAMS {max_new} {temp} " + " ".join(map(str, prompt_ids)))
+                candidates = []
+                for b_ids in (res.get("beams") or []):
+                    tac = tok.decode(b_ids)
+                    for stop_kw in ["\ntheorem ", "\nlemma ", "\ndef ", "\n/--", "\nend ", "\nsection "]:
+                        pos = tac.find(stop_kw)
+                        if pos != -1:
+                            tac = tac[:pos]
+                    tac = tac.strip()
+                    if tac and "sorry" not in tac and "axiom " not in tac:
+                        candidates.append(tac)
+                for atomic_tac in ["simp", "ring", "linarith", "norm_num", "omega", "aesop", "nlinarith"]:
+                    if atomic_tac not in candidates:
+                        candidates.append(atomic_tac)
+                
+                fixed = False
+                for idx, tac in enumerate(candidates, 1):
+                    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
+                        tf.write(prefix_text + tac + "\n")
+                        tmp_p = tf.name
+                    try:
+                        chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
+                        if chk.returncode == 0:
+                            print(f"[fix] VERIFIED on candidate #{idx}!\n```lean\n{tac}\n```")
+                            v_ids = tok.encode(f"User: Fix line {err_line}\nAssistant:\n{tac}\n\n")
+                            if len(v_ids) >= 6:
+                                send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, v_ids)))
+                            fixed = True
+                            break
+                    finally:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
+                if not fixed:
+                    print("[fix] No candidate verified yet.")
                 continue
 
 

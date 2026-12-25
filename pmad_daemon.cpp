@@ -1,0 +1,499 @@
+// pmad_daemon.cpp
+// Multi-cartridge streaming Spiral-PMAD-SpinorMoE daemon built directly on spiral_pmad_engine.hpp
+//
+// Compile:
+//   g++ -O3 -march=native -std=c++17 pmad_daemon.cpp -o pmad_daemon
+//
+// Interactive / Pipe Commands (one per line on stdin):
+//   LOAD <name> <path.pmad>                  -> Loads a distilled open-weights or domain .pmad cartridge
+//   INIT <name> <V> [N_osc]                  -> Initializes a fresh online-learning cartridge
+//   LIST                                     -> Lists all loaded cartridges, vocab sizes, and RAM usage
+//   LEARN <name> <id1> <id2> ...             -> Continually ingests tokens into cartridge <name> (0 backprop)
+//   SAVE <name> <path.pmad>                  -> Persists updated cartridge state to disk
+//   SCORE <name> <id1> <id2> ...             -> Computes causal PPL & Top-1/Top-5 on token sequence
+//   PREDICT <max_new> <temp> <id1> <id2> ... -> Multi-cartridge ensemble generation across all loaded cartridges
+//   QUIT                                     -> Exits cleanly
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <iomanip>
+#include <iostream>
+#include <memory>
+#include <random>
+#include <sstream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "spiral_pmad_engine.hpp"
+
+template <typename T>
+size_t vec_bytes(const std::vector<T>& v) {
+    return v.capacity() * sizeof(T);
+}
+
+size_t cartridge_mem_bytes(const pmad::PMADCartridge& c) {
+    return vec_bytes(c.word_spin) + vec_bytes(c.expert_spin) +
+           vec_bytes(c.sideband_rot) + vec_bytes(c.exp_sb_rot) + vec_bytes(c.skip_sb_rot) +
+           vec_bytes(c.class_trans) + vec_bytes(c.class_row_sum) +
+           vec_bytes(c.class_rep_tok) + vec_bytes(c.class_rep_prob) +
+           vec_bytes(c.adj_row_ptr) + vec_bytes(c.adj_tok) + vec_bytes(c.adj_weight) +
+           vec_bytes(c.ng_tok) + vec_bytes(c.ng_cnt) + vec_bytes(c.ng_tot_cnt) +
+           vec_bytes(c.word_total_out) + vec_bytes(c.word_class) + vec_bytes(c.p_uni);
+}
+
+int main(int argc, char** argv) {
+    std::ios::sync_with_stdio(false);
+    std::cin.tie(nullptr);
+
+    std::unordered_map<std::string, std::unique_ptr<pmad::PMADCartridge>> cartridges;
+    std::mt19937 rng(2026);
+
+    // Optional CLI preload: ./pmad_daemon name1:path1.pmad name2:path2.pmad
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        auto pos = arg.find(':');
+        if (pos != std::string::npos) {
+            std::string name = arg.substr(0, pos);
+            std::string path = arg.substr(pos + 1);
+            auto cart = std::make_unique<pmad::PMADCartridge>();
+            if (cart->load_pmad(path, name)) {
+                cartridges[name] = std::move(cart);
+            }
+        }
+    }
+
+    std::cout << "{\"status\":\"ready\",\"loaded\":" << cartridges.size() << "}\n" << std::flush;
+
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        std::istringstream iss(line);
+        std::string cmd;
+        iss >> cmd;
+
+        if (cmd == "QUIT" || cmd == "EXIT") {
+            std::cout << "{\"status\":\"bye\"}\n" << std::flush;
+            break;
+        } else if (cmd == "LOAD") {
+            std::string name, path;
+            iss >> name >> path;
+            auto cart = std::make_unique<pmad::PMADCartridge>();
+            if (cart->load_pmad(path, name)) {
+                size_t mb = cartridge_mem_bytes(*cart) / (1024 * 1024);
+                int v = cart->V;
+                cartridges[name] = std::move(cart);
+                std::cout << "{\"status\":\"ok\",\"cmd\":\"LOAD\",\"name\":\"" << name
+                          << "\",\"V\":" << v << ",\"mem_mb\":" << mb << "}\n" << std::flush;
+            } else {
+                std::cout << "{\"status\":\"error\",\"msg\":\"failed to load " << path << "\"}\n" << std::flush;
+            }
+        } else if (cmd == "INIT") {
+            std::string name;
+            int V = 32768, N_osc = 128;
+            iss >> name >> V;
+            if (iss >> N_osc) {}
+            auto cart = std::make_unique<pmad::PMADCartridge>();
+            cart->name = name;
+            cart->init_fresh(V, N_osc);
+            size_t mb = cartridge_mem_bytes(*cart) / (1024 * 1024);
+            cartridges[name] = std::move(cart);
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"INIT\",\"name\":\"" << name
+                      << "\",\"V\":" << V << ",\"mem_mb\":" << mb << "}\n" << std::flush;
+        } else if (cmd == "LIST") {
+            std::cout << "{\"status\":\"ok\",\"cartridges\":[";
+            bool first = true;
+            for (const auto& kv : cartridges) {
+                if (!first) std::cout << ",";
+                first = false;
+                std::cout << "{\"name\":\"" << kv.first << "\",\"V\":" << kv.second->V
+                          << ",\"mem_mb\":" << (cartridge_mem_bytes(*kv.second) / (1024 * 1024)) << "}";
+            }
+            std::cout << "]}\n" << std::flush;
+        } else if (cmd == "LEARN") {
+            std::string name;
+            iss >> name;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::vector<int> toks;
+            int id = 0;
+            while (iss >> id) toks.push_back(id);
+            it->second->ingest_tokens(toks);
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"LEARN\",\"name\":\"" << name
+                      << "\",\"tokens\":" << toks.size() << "}\n" << std::flush;
+        } else if (cmd == "SAVE") {
+            std::string name, path;
+            iss >> name >> path;
+            auto it = cartridges.find(name);
+            if (it != cartridges.end() && it->second->save_pmad(path)) {
+                std::cout << "{\"status\":\"ok\",\"cmd\":\"SAVE\",\"path\":\"" << path << "\"}\n" << std::flush;
+            } else {
+                std::cout << "{\"status\":\"error\",\"msg\":\"save failed\"}\n" << std::flush;
+            }
+        } else if (cmd == "SCORE") {
+            std::string name;
+            iss >> name;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::vector<int> toks;
+            int id = 0;
+            while (iss >> id) toks.push_back(id);
+            if (toks.size() < 2) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"need >= 2 tokens\"}\n" << std::flush;
+                continue;
+            }
+            const auto& c = *it->second;
+            pmad::SessionState st;
+            st.reset(c.N_spin);
+
+            double nll = 0.0;
+            int t1 = 0, t5 = 0;
+            std::vector<int> c_ids;
+            std::vector<double> c_probs;
+            for (size_t t = 0; t + 1 < toks.size(); ++t) {
+                int tgt = std::max(0, std::min(c.V - 1, toks[t + 1]));
+                double eff_uni = 0.015;
+                c.step_and_score(st, toks[t], c_ids, c_probs, eff_uni);
+                double p_tgt = eff_uni * c.p_uni[tgt];
+                for (size_t k = 0; k < c_ids.size(); ++k) {
+                    if (c_ids[k] == tgt) { p_tgt = c_probs[k]; break; }
+                }
+                nll -= std::log(std::max(1e-12, p_tgt));
+                int higher = 0;
+                for (size_t k = 0; k < c_ids.size(); ++k) {
+                    if (c_ids[k] != tgt && c_probs[k] > p_tgt) higher++;
+                }
+                if (higher == 0) t1++;
+                if (higher < 5) t5++;
+            }
+            double eval_n = static_cast<double>(toks.size() - 1);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"status\":\"ok\",\"cmd\":\"SCORE\",\"ppl\":" << std::exp(nll / eval_n)
+                      << ",\"top1_pct\":" << (100.0 * t1 / eval_n)
+                      << ",\"top5_pct\":" << (100.0 * t5 / eval_n) << "}\n" << std::flush;
+        } else if (cmd == "PREDICT") {
+            int max_new = 32;
+            double temp = 0.7;
+            iss >> max_new >> temp;
+            std::vector<int> prompt;
+            int id = 0;
+            while (iss >> id) prompt.push_back(id);
+
+            if (cartridges.empty() || prompt.empty()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"no cartridges loaded or empty prompt\"}\n" << std::flush;
+                continue;
+            }
+
+            using SessionMap = std::unordered_map<std::string, pmad::SessionState>;
+            SessionMap base_sessions;
+            std::unordered_map<std::string, double> cart_log_ev;
+            for (const auto& kv : cartridges) {
+                base_sessions[kv.first].reset(kv.second->N_spin);
+                cart_log_ev[kv.first] = 0.0;
+            }
+
+            // Prime all cartridges on the prompt & accumulate Bayesian log-evidence per cartridge
+            std::vector<int> c_ids;
+            std::vector<double> c_probs;
+            for (size_t p = 0; p + 1 < prompt.size(); ++p) {
+                int next_p = prompt[p + 1];
+                for (const auto& kv : cartridges) {
+                    const auto& cart = *kv.second;
+                    double eu = 0.015;
+                    cart.step_and_score(base_sessions[kv.first], prompt[p], c_ids, c_probs, eu);
+                    int clamped_next = std::max(0, std::min(cart.V - 1, next_p));
+                    double p_match = eu * cart.p_uni[clamped_next];
+                    for (size_t k = 0; k < c_ids.size(); ++k) {
+                        if (c_ids[k] == clamped_next) { p_match = c_probs[k]; break; }
+                    }
+                    cart_log_ev[kv.first] += std::log(std::max(1e-9, p_match));
+                }
+            }
+
+            // Softmax over prompt log-evidence to compute sharp cartridge routing weights
+            double max_ev = -1e30;
+            for (const auto& kv : cart_log_ev) max_ev = std::max(max_ev, kv.second);
+            std::unordered_map<std::string, double> cart_weight;
+            double sum_w = 0.0;
+            for (const auto& kv : cart_log_ev) {
+                double w = std::exp(std::max(-30.0, kv.second - max_ev));
+                cart_weight[kv.first] = w;
+                sum_w += w;
+            }
+            for (auto& kv : cart_weight) kv.second /= std::max(1e-12, sum_w);
+
+            // Helper: Dynamic Rolling-Context Phase-Annealed Attractor Retrieval
+            // with Monotonic Causal Order Phase Cursor (prevents jumping backward or skipping ahead)
+            auto apply_dynamic_attractor_guidance = [&](int step_idx,
+                                                        const std::vector<int>& prompt_toks,
+                                                        const std::vector<int>& gen_so_far,
+                                                        std::unordered_map<int, double>& scores_out) {
+                const int H_harm = 4;
+                double harm_w[4] = {1.0, 0.5, 1.0 / 3.0, 0.25};
+                double hw_sum = harm_w[0] + harm_w[1] + harm_w[2] + harm_w[3];
+                for (int h = 0; h < H_harm; ++h) harm_w[h] /= hw_sum;
+
+                // Keep original question anchor + most recent 16 generated tokens
+                std::vector<int> anchored_ctx = prompt_toks;
+                size_t g_start = (gen_so_far.size() > 16) ? (gen_so_far.size() - 16) : 0;
+                anchored_ctx.insert(anchored_ctx.end(), gen_so_far.begin() + g_start, gen_so_far.end());
+
+                for (const auto& kv : cartridges) {
+                    const auto& cart = *kv.second;
+                    double w_cart = cart_weight[kv.first];
+                    if (w_cart < 1e-4 || cart.episode_bank.empty()) continue;
+
+                    const int N_sp = cart.N_spin;
+                    const double inv_N = 1.0 / static_cast<double>(N_sp);
+                    std::vector<int> q_chain;
+                    std::vector<pmad::Quat> phi_q = cart.compute_cue_spinor(anchored_ctx.data(), anchored_ctx.size(), &q_chain);
+                    const size_t P = cart.episode_bank.size();
+                    std::vector<double> ep_scores(P, 0.0), pi_p(P, 0.0);
+
+                    // Symmetric F1 subword-chain overlap against episode's declaration name (stops at first '(' / '{' / '[' / ':')
+                    std::vector<double> chain_scores(P, 0.0);
+                    for (size_t p = 0; p < P; ++p) {
+                        const auto& ep_toks = cart.episode_bank[p].tokens;
+                        size_t header_end = std::min<size_t>(16, ep_toks.size());
+                        size_t ep_header_cnt = 0;
+                        for (size_t ei = 0; ei < header_end; ++ei) {
+                            int et = ep_toks[ei];
+                            if (ei >= 3 && cart.p_uni[et] > 0.004) { header_end = ei; break; }
+                            if (cart.p_uni[et] <= 0.012) ep_header_cnt++;
+                        }
+                        size_t search_lim = gen_so_far.empty() ? header_end : ep_toks.size();
+                        int best_run = 0;
+                        for (size_t qi = 0; qi < q_chain.size(); ++qi) {
+                            for (size_t ei = 0; ei < search_lim; ++ei) {
+                                int run = 0;
+                                while (qi + run < q_chain.size() && ei + run < search_lim &&
+                                       q_chain[qi + run] == ep_toks[ei + run]) {
+                                    run++;
+                                }
+                                if (run > best_run) best_run = run;
+                            }
+                        }
+                        double denom = static_cast<double>(q_chain.size() + std::max<size_t>(1, ep_header_cnt));
+                        chain_scores[p] = (best_run > 0) ? (2.0 * static_cast<double>(best_run) / denom) : 0.0;
+                    }
+
+                    // 8 fast annealed relaxation steps on the anchored rolling spinor
+                    double beta = 28.0;
+                    for (int rstep = 0; rstep < 8; ++rstep) {
+                        double max_s = -1e30;
+                        for (size_t p = 0; p < P; ++p) {
+                            const auto& attr = cart.episode_bank[p].attr_spin;
+                            if (static_cast<int>(attr.size()) < N_sp) continue;
+                            double zr[4] = {0.0, 0.0, 0.0, 0.0};
+                            double zi[4] = {0.0, 0.0, 0.0, 0.0};
+                            for (int j = 0; j < N_sp; ++j) {
+                                pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(attr[j]));
+                                double c1 = dq.w;
+                                double s1 = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+                                double ch = c1, sh = s1;
+                                zr[0] += ch; zi[0] += sh;
+                                for (int h = 1; h < H_harm; ++h) {
+                                    double nc = ch * c1 - sh * s1;
+                                    double ns = sh * c1 + ch * s1;
+                                    ch = nc; sh = ns;
+                                    zr[h] += ch; zi[h] += sh;
+                                }
+                            }
+                            double sp = 0.0;
+                            for (int h = 0; h < H_harm; ++h) {
+                                double re = zr[h] * inv_N;
+                                double im = zi[h] * inv_N;
+                                sp += harm_w[h] * (re * re + im * im);
+                            }
+                            ep_scores[p] = 0.25 * sp + 0.75 * chain_scores[p];
+                            max_s = std::max(max_s, ep_scores[p]);
+                        }
+                        double pi_sum = 0.0;
+                        for (size_t p = 0; p < P; ++p) {
+                            pi_p[p] = std::exp(std::min(40.0, beta * (ep_scores[p] - max_s)));
+                            pi_sum += pi_p[p];
+                        }
+                        for (size_t p = 0; p < P; ++p) pi_p[p] /= std::max(1e-12, pi_sum);
+                        for (size_t p = 0; p < P; ++p) {
+                            if (pi_p[p] < 0.05) continue;
+                            const auto& attr = cart.episode_bank[p].attr_spin;
+                            double step_alpha = std::min(0.45, 0.25 * pi_p[p]);
+                            for (int j = 0; j < N_sp; ++j) {
+                                phi_q[j] = pmad::q_slerp_lin(phi_q[j], attr[j], step_alpha);
+                            }
+                        }
+                        beta *= 1.25;
+                    }
+
+                    // Causal Left-to-Right Order Alignment
+                    for (size_t p = 0; p < P; ++p) {
+                        if (pi_p[p] < 0.12) continue;
+                        const auto& toks = cart.episode_bank[p].tokens;
+                        if (toks.empty()) continue;
+
+                        if (step_idx == 0) {
+                            scores_out[toks[0]] += w_cart * pi_p[p] * 35.0;
+                            if (toks.size() > 1) scores_out[toks[1]] += w_cart * pi_p[p] * 12.0;
+                            continue;
+                        }
+
+                        size_t best_next_idx = std::min(toks.size() - 1, static_cast<size_t>(step_idx));
+                        int best_suffix_len = 0;
+                        double best_align_score = -1.0;
+
+                        for (size_t end_i = 0; end_i + 1 < toks.size(); ++end_i) {
+                            int match_len = 0;
+                            while (match_len < static_cast<int>(gen_so_far.size()) &&
+                                   match_len <= static_cast<int>(end_i) &&
+                                   toks[end_i - match_len] == gen_so_far[gen_so_far.size() - 1 - match_len]) {
+                                match_len++;
+                            }
+                            if (match_len > 0) {
+                                double order_dist = std::abs(static_cast<double>(end_i + 1) - static_cast<double>(step_idx));
+                                double align_sc = static_cast<double>(match_len) * std::exp(-0.12 * order_dist);
+                                if (align_sc > best_align_score) {
+                                    best_align_score = align_sc;
+                                    best_suffix_len = match_len;
+                                    best_next_idx = end_i + 1;
+                                }
+                            }
+                        }
+
+                        double order_boost = (best_suffix_len > 0) ? (15.0 * best_align_score) : 6.0;
+                        scores_out[toks[best_next_idx]] += w_cart * pi_p[p] * order_boost;
+                    }
+                }
+            };
+
+
+            // 4-Beam Search over value-semantic SessionState maps
+            struct Beam {
+                double score = 0.0;
+                int last_tok = 0;
+                std::vector<int> tokens;
+                SessionMap sessions;
+            };
+
+            const int BEAM_W = (temp <= 1e-3) ? 4 : 3;
+            const int BRANCH_K = 4;
+            std::vector<Beam> beams(1);
+            beams[0].score = 0.0;
+            beams[0].last_tok = prompt.back();
+            beams[0].sessions = std::move(base_sessions);
+
+            int tail_beg = std::max(0, static_cast<int>(prompt.size()) - 3);
+
+            std::unordered_map<int, double> pooled_scores;
+            for (int step = 0; step < max_new; ++step) {
+                std::vector<Beam> next_beams;
+                next_beams.reserve(beams.size() * BRANCH_K);
+
+                for (size_t b = 0; b < beams.size(); ++b) {
+                    pooled_scores.clear();
+                    int cur_last = beams[b].last_tok;
+                    for (const auto& kv : cartridges) {
+                        const auto& cart = *kv.second;
+                        double w_cart = cart_weight[kv.first];
+                        if (w_cart < 1e-4) continue;
+                        double eu = 0.015;
+                        cart.step_and_score(beams[b].sessions[kv.first], cur_last, c_ids, c_probs, eu);
+                        for (size_t k = 0; k < c_ids.size(); ++k) {
+                            int tok_id = c_ids[k];
+                            if (tok_id == cart.V - 1) continue;
+                            double signal = std::max(0.0, c_probs[k] - eu * cart.p_uni[tok_id]);
+                            if (signal > 0.0) {
+                                pooled_scores[tok_id] += w_cart * signal;
+                            }
+                        }
+                    }
+
+                    // Dynamic rolling-window associative recall with monotonic causal order alignment
+                    std::vector<int> rolling_ctx = prompt;
+                    rolling_ctx.insert(rolling_ctx.end(), beams[b].tokens.begin(), beams[b].tokens.end());
+                    apply_dynamic_attractor_guidance(step, prompt, beams[b].tokens, pooled_scores);
+                    if (pooled_scores.empty()) continue;
+
+                    // Penalize only the 3-token prompt boundary (`?`, `\n`, `Assistant:`)
+                    for (int pr_idx = tail_beg; pr_idx < static_cast<int>(prompt.size()); ++pr_idx) {
+                        auto it_pr = pooled_scores.find(prompt[pr_idx]);
+                        if (it_pr != pooled_scores.end()) it_pr->second /= 2.5;
+                    }
+
+                    // 5-gram anti-cycle filter over generated tokens only
+                    const auto& gen_seq = beams[b].tokens;
+                    if (gen_seq.size() >= 5) {
+                        size_t n_g = gen_seq.size();
+                        for (size_t idx = 0; idx + 4 < n_g; ++idx) {
+                            if (gen_seq[idx]     == gen_seq[n_g - 4] &&
+                                gen_seq[idx + 1] == gen_seq[n_g - 3] &&
+                                gen_seq[idx + 2] == gen_seq[n_g - 2] &&
+                                gen_seq[idx + 3] == gen_seq[n_g - 1]) {
+                                int forbidden_next = gen_seq[idx + 4];
+                                auto it_f = pooled_scores.find(forbidden_next);
+                                if (it_f != pooled_scores.end()) it_f->second *= 1e-4;
+                            }
+                        }
+                    }
+
+                    double norm_sum = 0.0;
+                    std::vector<std::pair<double, int>> ranked;
+                    ranked.reserve(pooled_scores.size());
+                    for (const auto& pr : pooled_scores) {
+                        norm_sum += pr.second;
+                        ranked.push_back({pr.second, pr.first});
+                    }
+                    int k_keep = std::min(BRANCH_K, static_cast<int>(ranked.size()));
+                    std::partial_sort(ranked.begin(), ranked.begin() + k_keep, ranked.end(),
+                                      [](const auto& x, const auto& y) { return x.first > y.first; });
+
+                    for (int m = 0; m < k_keep; ++m) {
+                        double p_norm = ranked[m].first / std::max(1e-12, norm_sum);
+                        double step_logp = std::log(std::max(1e-12, p_norm));
+                        if (temp > 1e-3) {
+                            std::uniform_real_distribution<double> u01(1e-9, 1.0 - 1e-9);
+                            double gumbel = -std::log(-std::log(u01(rng)));
+                            step_logp += temp * gumbel;
+                        }
+                        Beam nb;
+                        nb.score = beams[b].score + step_logp;
+                        nb.last_tok = ranked[m].second;
+                        nb.tokens = beams[b].tokens;
+                        nb.tokens.push_back(ranked[m].second);
+                        nb.sessions = beams[b].sessions;
+                        next_beams.push_back(std::move(nb));
+                    }
+                }
+
+                if (next_beams.empty()) break;
+                int keep_beams = std::min(BEAM_W, static_cast<int>(next_beams.size()));
+                std::partial_sort(next_beams.begin(), next_beams.begin() + keep_beams, next_beams.end(),
+                                  [](const Beam& a, const Beam& b) { return a.score > b.score; });
+                next_beams.resize(keep_beams);
+                beams = std::move(next_beams);
+            }
+
+            const std::vector<int>& generated = beams.empty() ? std::vector<int>{} : beams[0].tokens;
+
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"PREDICT\",\"generated\":[";
+            for (size_t i = 0; i < generated.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << generated[i];
+            }
+            std::cout << "]}\n" << std::flush;
+        }
+
+ else {
+            std::cout << "{\"status\":\"error\",\"msg\":\"unknown command: " << cmd << "\"}\n" << std::flush;
+        }
+    }
+
+    return 0;
+}
+

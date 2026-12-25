@@ -1090,6 +1090,8 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::vector<Quat> stack_spin((D_MAX + 2) * N_spin, {1.0, 0.0, 0.0, 0.0});
         std::array<int, 18> stack_opener{};
         int stack_depth = 0;
+        double phi_depth = 0.0; // bench_14 continuous phase-winding stack coordinate
+        const double d_theta_d = 2.0 * M_PI / static_cast<double>(D_MAX + 4);
 
         std::vector<Quat> fast_q(N_spin, {1.0, 0.0, 0.0, 0.0});
         std::vector<Quat> slow_q(N_spin, {1.0, 0.0, 0.0, 0.0});
@@ -1098,7 +1100,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::vector<Quat> pred_moe_sb_q(N_spin, {1.0, 0.0, 0.0, 0.0});
         std::vector<Quat> pred_skip_sb_q(N_spin, {1.0, 0.0, 0.0, 0.0});
 
-        // Higher-layer gyroscope gimbal states (1..N_LAYERS-1)
         std::vector<std::vector<Quat>> h_fast(N_LAYERS, std::vector<Quat>(N_spin, {1.0, 0.0, 0.0, 0.0}));
         std::vector<std::vector<Quat>> h_slow(N_LAYERS, std::vector<Quat>(N_spin, {1.0, 0.0, 0.0, 0.0}));
         std::vector<std::vector<Quat>> h_comp(N_LAYERS, std::vector<Quat>(N_spin, {1.0, 0.0, 0.0, 0.0}));
@@ -1119,8 +1120,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::array<int, 64> ep_ring{};
         ep_ring.fill(-1);
 
-        // Auto-scaled power-of-2 Kuramoto Associative Induction Ring matching full test_L lookback
-        // (e.g., test_L = 1024 -> IND_WIN = 1024; test_L = 4096 -> IND_WIN = 4096)
         int ind_win_calc = 512;
         while (ind_win_calc < test_L) ind_win_calc <<= 1;
         const int IND_WIN = ind_win_calc;
@@ -1132,6 +1131,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
         std::vector<int> cand_ids(K_attr + K_class_rep + MAX_EXTRA + 64);
         std::vector<double> cand_probs(K_attr + K_class_rep + MAX_EXTRA + 64);
         std::array<int, 16> hist{};
+        double prev_align = 1.0; // bench_13 sensory alignment C_{t-1}
 
         for (int t = 0; t < test_L; ++t) {
             int u = corp.test_tokens[t];
@@ -1141,6 +1141,19 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
             hist[0] = u;
 
             const Quat* uq = &word_spin[static_cast<size_t>(u) * N_spin];
+
+            // bench_13: Sensory phase alignment C_t -> accelerate forgetting on section shifts
+            double cur_align = 1.0;
+            if (t > 0) {
+                double al_sum = 0.0;
+                for (int j = 0; j < N_spin; ++j) {
+                    al_sum += std::abs(composite_q[j].w * uq[j].w + composite_q[j].x * uq[j].x +
+                                       composite_q[j].y * uq[j].y + composite_q[j].z * uq[j].z);
+                }
+                cur_align = al_sum * inv_Nspin;
+            }
+            const double eff_a_slow = (t >= 2 && cur_align < 0.45 && prev_align < 0.45) ? 0.75 : a_slow;
+            prev_align = cur_align;
 
             // 1. RG-decimated gyroscope gimbal updates (dt_ell = 2^ell)
             for (int ell = 1; ell < N_LAYERS; ++ell) {
@@ -1172,10 +1185,11 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             }
 
-            // 3. Layer 0 (Exact 22.6 PPL Core)
+            // 3. Layer 0 + bench_14 Continuous Phase-Winding LIFO Stack
             int role = hub_role[u];
             if (role == +1 && stack_depth < D_MAX) {
                 stack_depth++;
+                phi_depth += d_theta_d;
                 stack_opener[stack_depth] = u;
                 std::copy(slow_q.begin(), slow_q.end(), &stack_spin[stack_depth * N_spin]);
             } else if (role == -1 && stack_depth > 0) {
@@ -1184,6 +1198,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                     slow_q[j] = q_slerp_lin(slow_q[j], parent_q[j], 0.50);
                 }
                 stack_depth--;
+                phi_depth = std::max(0.0, phi_depth - d_theta_d);
             }
 
             for (int j = 0; j < N_spin; ++j) {
@@ -1191,7 +1206,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 fast_q[j] = q_slerp_lin(composed_fast, uq[j], 1.0 - a_fast);
 
                 Quat composed_slow = q_mul(uq[j], slow_q[j]);
-                slow_q[j] = q_slerp_lin(slow_q[j], composed_slow, 1.0 - a_slow);
+                slow_q[j] = q_slerp_lin(slow_q[j], composed_slow, 1.0 - eff_a_slow);
 
                 composite_q[j] = q_slerp_lin(fast_q[j], slow_q[j], mix_slow);
             }
@@ -1296,13 +1311,13 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 query_basin(static_cast<int>(h_log_skip & (NGRAM_BASINS - 1)), 2.0, 8.0);
             }
             if (stack_depth > 0 && stack_opener[stack_depth] != u) {
+                uint32_t wind_bin = static_cast<uint32_t>(std::round(phi_depth / d_theta_d));
                 uint32_t h_stk = (static_cast<uint32_t>(stack_opener[stack_depth]) * 2971215073u) ^
-                                 (static_cast<uint32_t>(stack_depth) * 1640531513u) ^
+                                 (wind_bin * 1640531513u) ^
                                  (static_cast<uint32_t>(u) * 2654435761u) ^ 0x517cc1b7u;
                 query_basin(static_cast<int>(h_stk & (NGRAM_BASINS - 1)), 2.0, 6.0);
             }
 
-            // Build Episodic Entity Cache distribution P_ep(v) over recent content tokens
             std::array<int, 24> ep_toks{};
             std::array<double, 24> ep_weights{};
             int n_ep = 0;
@@ -1336,13 +1351,7 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             }
 
-            // ---------------------------------------------------------------
-            // KURAMOTO ASSOCIATIVE INDUCTION HEAD (Dynamic MAX_IND_GRAM Prefix Lock)
-            // Change MAX_IND_GRAM (1..16) to compile in any n-gram induction depth;
-            // prefix gain scales geometrically (4^(k-1)) and mixture confidence
-            // saturates smoothly via RG participation ratio toward 0.72.
-            // ---------------------------------------------------------------
-            constexpr int MAX_IND_GRAM = 1024; // Full-window dynamic n-gram induction (1..IND_WIN)
+            constexpr int MAX_IND_GRAM = 1024;
             std::array<int, 32> ind_toks{};
             std::array<double, 32> ind_weights{};
             int n_ind = 0;
@@ -1357,7 +1366,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 int x_succ = ind_tok_ring[slot_succ];
                 if (x_prev < 0 || x_succ < 0 || x_prev != u) continue;
 
-                // Full-ring backward prefix match up to MAX_IND_GRAM (using ind_tok_ring directly)
                 int prefix_len = 1;
                 int max_k = std::min({MAX_IND_GRAM, t + 1, ind_lookback - dt + 1});
                 while (prefix_len < max_k &&
@@ -1374,7 +1382,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                                        composite_q[j].y * q_past[j].y + composite_q[j].z * q_past[j].z);
                 }
                 double r_ctx = ctx_ov * inv_Nspin;
-                // Clamp exponent at 60 (2^60) so prefix_len >= 513 never overflows IEEE-754 double
                 double prefix_mult = std::ldexp(1.0, std::min(60, 2 * (prefix_len - 1)));
                 double prefix_conf = (prefix_len >= 2) ? 1.0 : 0.75;
                 double w_ind = prefix_mult * std::exp(-static_cast<double>(dt) / ind_decay_tau) *
@@ -1411,7 +1418,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
             double out_tot = word_total_out[u];
             double base_conf = out_tot / (out_tot + 3.0);
-            // Smooth RG saturation curve up to 0.94 asymptote for long verbatim passages
             double ind_cap = 0.0;
             if (best_prefix_len == 1) {
                 ind_cap = 0.06;
@@ -1496,12 +1502,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
 
             int n_lex_cands = n_cands;
 
-            // ---------------------------------------------------------------
-            // 2-STEP COUNTERFACTUAL LOOKAHEAD SPINOR ROLLOUT (Top-12 Micro-Beam)
-            // Virtually steps fast_q & slow_q forward through top-12 candidates v
-            // and scores counterfactual consistency with slow_q, LIFO stack, and
-            // 2-step successor spinor q_{w*(v)}.
-            // ---------------------------------------------------------------
             if (n_lex_cands > 1) {
                 std::array<int, 12> top_idx{};
                 int n_top = std::min(12, n_lex_cands);
@@ -1604,7 +1604,6 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 return 0.0;
             };
 
-
             auto get_ind_prob = [&](int v) -> double {
                 if (ind_sum_w <= 0.0) return 0.0;
                 for (int i = 0; i < n_ind; ++i) {
@@ -1664,20 +1663,17 @@ BenchResult bench_spiral_pmad_factored_vocab(int V, int B_coarse, int B_fine, in
                 }
             }
 
-            // Store observed token in 64-token episodic ring & 512-token induction ring
             ep_ring[t & (EP_WIN - 1)] = u;
             int ind_slot = t & (IND_WIN - 1);
             ind_tok_ring[ind_slot] = u;
             std::copy(composite_q.begin(), composite_q.end(), &ctx_ring[ind_slot * N_spin]);
-
         }
-        
-        
 
         last_nll = nll_acc;
         last_top1 = t1_acc;
         last_top5 = t5_acc;
     };
+
 
 
     auto t_inf0 = Clock::now();

@@ -1,0 +1,1169 @@
+// spiral_pmad_engine.hpp
+// Reusable C++17 header extracted from spiral_pmad_bench_19_pmad_only.cpp
+// Supports loading/saving .pmad binary cartridges, online continual ingestion,
+// and stateful causal next-token probability scoring.
+
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <fstream>
+#include <numeric>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace pmad {
+
+struct Quat {
+    double w, x, y, z;
+};
+
+inline Quat q_mul(const Quat& a, const Quat& b) {
+    return {
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+    };
+}
+
+inline Quat q_conj(const Quat& a) {
+    return {a.w, -a.x, -a.y, -a.z};
+}
+
+inline Quat q_norm(const Quat& a) {
+    double inv_n = 1.0 / (std::sqrt(a.w * a.w + a.x * a.x + a.y * a.y + a.z * a.z) + 1e-12);
+    return {a.w * inv_n, a.x * inv_n, a.y * inv_n, a.z * inv_n};
+}
+
+inline Quat q_slerp_lin(const Quat& a, const Quat& b, double alpha) {
+    double dot = a.w * b.w + a.x * b.x + a.y * b.y + a.z * b.z;
+    double sgn = (dot < 0.0) ? -1.0 : 1.0;
+    return q_norm({
+        (1.0 - alpha) * a.w + alpha * sgn * b.w,
+        (1.0 - alpha) * a.x + alpha * sgn * b.x,
+        (1.0 - alpha) * a.y + alpha * sgn * b.y,
+        (1.0 - alpha) * a.z + alpha * sgn * b.z
+    });
+}
+
+template <typename T>
+inline void write_vec(std::ofstream& out, const std::vector<T>& v) {
+    uint64_t n = static_cast<uint64_t>(v.size());
+    out.write(reinterpret_cast<const char*>(&n), sizeof(n));
+    if (n > 0) out.write(reinterpret_cast<const char*>(v.data()), n * sizeof(T));
+}
+
+template <typename T>
+inline bool read_vec(std::ifstream& in, std::vector<T>& v) {
+    uint64_t n = 0;
+    if (!in.read(reinterpret_cast<char*>(&n), sizeof(n))) return false;
+    v.resize(static_cast<size_t>(n));
+    if (n > 0 && !in.read(reinterpret_cast<char*>(v.data()), n * sizeof(T))) return false;
+    return true;
+}
+
+// Per-session causal inference state (fast/slow SU(2) oscillators, LIFO stack, episodic & induction rings)
+struct SessionState {
+    int t = 0;
+    int N_spin = 32;
+    int stack_depth = 0;
+    double phi_depth = 0.0;   // bench_14 continuous phase-winding stack coordinate
+    double prev_align = 1.0;  // bench_13 sensory alignment C_{t-1} for drift detection
+
+    std::vector<Quat> stack_spin;
+    std::array<int, 18> stack_opener{};
+    std::vector<Quat> fast_q;
+    std::vector<Quat> slow_q;
+    std::vector<Quat> composite_q;
+    std::vector<Quat> pred_sb_q;
+    std::vector<Quat> pred_moe_sb_q;
+    std::vector<Quat> pred_skip_sb_q;
+    std::array<int, 16> hist{};
+
+    static constexpr int EP_WIN = 64;
+    std::array<int, 64> ep_ring{};
+
+    static constexpr int IND_WIN = 1024;
+    std::vector<int> ind_tok_ring;
+    std::vector<Quat> ctx_ring;
+
+    static constexpr int FAST_BASINS = 262144;
+    std::vector<int> fast_top1_tok;
+    std::vector<uint16_t> fast_top1_cnt;
+    std::vector<uint16_t> fast_tot_cnt;
+
+    void reset(int n_spin) {
+        t = 0;
+        N_spin = n_spin;
+        stack_depth = 0;
+        phi_depth = 0.0; 
+        prev_align = 1.0;
+        stack_spin.assign(18 * N_spin, {1.0, 0.0, 0.0, 0.0});
+        stack_opener.fill(0);
+        fast_q.assign(N_spin, {1.0, 0.0, 0.0, 0.0});
+        slow_q.assign(N_spin, {1.0, 0.0, 0.0, 0.0});
+        composite_q.assign(N_spin, {1.0, 0.0, 0.0, 0.0});
+        pred_sb_q.assign(N_spin, {1.0, 0.0, 0.0, 0.0});
+        pred_moe_sb_q.assign(N_spin, {1.0, 0.0, 0.0, 0.0});
+        pred_skip_sb_q.assign(N_spin, {1.0, 0.0, 0.0, 0.0});
+        hist.fill(0);
+        ep_ring.fill(-1);
+        ind_tok_ring.assign(IND_WIN, -1);
+        ctx_ring.assign(IND_WIN * N_spin, {1.0, 0.0, 0.0, 0.0});
+        fast_top1_tok.assign(FAST_BASINS, -1);
+        fast_top1_cnt.assign(FAST_BASINS, 0);
+        fast_tot_cnt.assign(FAST_BASINS, 0);
+    }
+
+    void record_fast_basin(int b_idx, int tok) {
+        if (fast_tot_cnt[b_idx] < 65000) fast_tot_cnt[b_idx]++;
+        if (fast_top1_tok[b_idx] == tok) {
+            if (fast_top1_cnt[b_idx] < 65000) fast_top1_cnt[b_idx]++;
+        } else if (fast_top1_tok[b_idx] == -1) {
+            fast_top1_tok[b_idx] = tok;
+            fast_top1_cnt[b_idx] = 1;
+        } else if (fast_top1_cnt[b_idx] > 1) {
+            fast_top1_cnt[b_idx]--;
+        } else {
+            fast_top1_tok[b_idx] = tok;
+            fast_top1_cnt[b_idx] = 1;
+        }
+    }
+};
+
+struct PMADCartridge {
+    std::string name;
+    int V = 0;
+    int N_osc = 128;
+    int N_spin = 32;
+    int K_top = 512;
+    static constexpr int N_EXP = 8;
+    static constexpr int K_CLASS_REP = 32;
+    static constexpr int NGRAM_BASINS = 8388608;
+    static constexpr int BASIN_K = 2;
+
+    std::vector<Quat> word_spin;
+    std::vector<Quat> expert_spin;
+    std::vector<Quat> sideband_rot;
+    std::vector<Quat> exp_sb_rot;
+    std::vector<Quat> skip_sb_rot;
+    std::vector<double> class_trans;
+    std::vector<double> class_row_sum;
+    std::vector<int> class_rep_tok;
+    std::vector<double> class_rep_prob;
+    std::vector<uint32_t> adj_row_ptr;
+    std::vector<int> adj_tok;
+    std::vector<double> adj_weight;
+    std::vector<int> ng_tok;
+    std::vector<uint16_t> ng_cnt;
+    std::vector<uint16_t> ng_tot_cnt;
+    std::vector<double> word_total_out;
+    std::vector<int> word_class;
+    std::vector<double> p_uni;
+    std::vector<int> hub_role;
+
+    // Online dynamic bigram overlay for streaming daemon updates (new PDFs / .lean files)
+    std::unordered_map<uint64_t, double> online_bigrams;
+    
+    // bench_12 Non-Abelian State-Routed Generator Mask: 8-bit expert affinity per CSR edge
+    std::vector<uint8_t> exp_edge_mask;
+    
+        // bench_9 Multi-Pattern Associative Phase-Memory Bank (Eq. 34-36):
+    // Stores P episode attractors (slow_q spinor signature + token trajectory)
+    // retrieved via multi-harmonic spinor resonance Z_{mem, h}^{(p)}
+    struct AssociativeEpisode {
+        std::vector<Quat> attr_spin; // N_spin unit quaternions summarizing the episode
+        std::vector<int> tokens;     // Realized token sequence of the episode
+    };
+    std::vector<AssociativeEpisode> episode_bank;
+
+    // Retrieves top-matching episodes via bench_9 multi-harmonic coherence
+    // and returns a token -> associative resonance boost map
+    std::unordered_map<int, double> recall_associative_tokens(const std::vector<Quat>& query_q,
+                                                              int H_harm = 4,
+                                                              double beta_recall = 24.0) const {
+        std::unordered_map<int, double> boost_map;
+        if (episode_bank.empty() || static_cast<int>(query_q.size()) < N_spin) return boost_map;
+
+        const double inv_N = 1.0 / static_cast<double>(N_spin);
+        std::vector<double> harm_w(H_harm);
+        double w_sum = 0.0;
+        for (int h = 0; h < H_harm; ++h) {
+            harm_w[h] = 1.0 / static_cast<double>(h + 1);
+            w_sum += harm_w[h];
+        }
+        for (int h = 0; h < H_harm; ++h) harm_w[h] /= w_sum;
+
+        size_t P = episode_bank.size();
+        std::vector<double> scores(P, 0.0);
+        double max_s = -1e30;
+
+        for (size_t p = 0; p < P; ++p) {
+            const auto& attr = episode_bank[p].attr_spin;
+            if (static_cast<int>(attr.size()) < N_spin) continue;
+            std::vector<double> zr(H_harm, 0.0), zi(H_harm, 0.0);
+
+            // bench_9 zero-trig complex phasor recurrence across harmonics h = 1..H_harm
+            for (int j = 0; j < N_spin; ++j) {
+                Quat dq = q_mul(query_q[j], q_conj(attr[j]));
+                double c1 = dq.w;
+                double s1 = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+                double ch = c1, sh = s1;
+                zr[0] += ch; zi[0] += sh;
+                for (int h = 1; h < H_harm; ++h) {
+                    double nc = ch * c1 - sh * s1;
+                    double ns = sh * c1 + ch * s1;
+                    ch = nc; sh = ns;
+                    zr[h] += ch; zi[h] += sh;
+                }
+            }
+
+            double sp = 0.0;
+            for (int h = 0; h < H_harm; ++h) {
+                double re = zr[h] * inv_N;
+                double im = zi[h] * inv_N;
+                sp += harm_w[h] * (re * re + im * im);
+            }
+            scores[p] = sp;
+            max_s = std::max(max_s, sp);
+        }
+
+        std::vector<double> pi(P, 0.0);
+        double pi_sum = 0.0;
+        for (size_t p = 0; p < P; ++p) {
+            pi[p] = std::exp(beta_recall * (scores[p] - max_s));
+            pi_sum += pi[p];
+        }
+        for (size_t p = 0; p < P; ++p) {
+            pi[p] /= std::max(1e-12, pi_sum);
+            if (pi[p] < 0.05) continue;
+            const auto& toks = episode_bank[p].tokens;
+            for (size_t idx = 0; idx < toks.size(); ++idx) {
+                double pos_w = 1.0 / (1.0 + 0.015 * static_cast<double>(idx));
+                boost_map[toks[idx]] += pi[p] * pos_w;
+            }
+        }
+        return boost_map;
+    }
+
+
+
+
+    void init_fresh(int vocab_size, int n_osc = 128) {
+        V = vocab_size;
+        N_osc = n_osc;
+        N_spin = std::max(8, N_osc / 4);
+        K_top = std::min(512, std::max(32, V / 64));
+
+        word_spin.resize(static_cast<size_t>(V) * N_spin);
+        for (int v = 0; v < V; ++v) {
+            for (int j = 0; j < N_spin; ++j) {
+                int hm = (j % 16) + 1;
+                double theta = 2.0 * M_PI * static_cast<double>(hm * ((v * 2654435761u) % 4096)) / 4096.0 +
+                               0.35 * std::sin(0.7 * v + 0.3 * j);
+                double ax = std::sin(1.3 * v + 0.5 * j);
+                double ay = std::cos(1.7 * v + 0.9 * j);
+                double az = std::sin(2.1 * v + 1.1 * j);
+                double inv_ax = 1.0 / (std::sqrt(ax * ax + ay * ay + az * az) + 1e-12);
+                double s_ht = std::sin(0.5 * theta);
+                word_spin[static_cast<size_t>(v) * N_spin + j] = {
+                    std::cos(0.5 * theta), s_ht * ax * inv_ax, s_ht * ay * inv_ax, s_ht * az * inv_ax
+                };
+            }
+        }
+        expert_spin.resize(N_EXP * N_spin);
+        for (int e = 0; e < N_EXP; ++e) {
+            for (int j = 0; j < N_spin; ++j) {
+                double theta = 2.0 * M_PI * static_cast<double>(((j % 8) + 1) * (e + 1)) / static_cast<double>(N_EXP + 1);
+                double ax = std::cos(0.8 * e + 0.3 * j), ay = std::sin(1.1 * e + 0.7 * j), az = std::cos(1.5 * e - 0.5 * j);
+                double inv_ax = 1.0 / (std::sqrt(ax * ax + ay * ay + az * az) + 1e-12);
+                double s_ht = std::sin(0.5 * theta);
+                expert_spin[e * N_spin + j] = {std::cos(0.5 * theta), s_ht * ax * inv_ax, s_ht * ay * inv_ax, s_ht * az * inv_ax};
+            }
+        }
+        sideband_rot.assign(K_top * N_spin, {1.0, 0.0, 0.0, 0.0});
+        exp_sb_rot.assign(N_EXP * N_spin, {1.0, 0.0, 0.0, 0.0});
+        skip_sb_rot.assign(N_EXP * N_spin, {1.0, 0.0, 0.0, 0.0});
+        class_trans.assign(K_top * K_top, 0.05);
+        class_row_sum.assign(K_top, 0.05 * K_top);
+        class_rep_tok.assign(K_top * K_CLASS_REP, -1);
+        class_rep_prob.assign(K_top * K_CLASS_REP, 0.0);
+        adj_row_ptr.assign(V + 1, 0);
+        adj_tok.clear();
+        adj_weight.clear();
+        ng_tok.assign(static_cast<size_t>(NGRAM_BASINS) * BASIN_K, -1);
+        ng_cnt.assign(static_cast<size_t>(NGRAM_BASINS) * BASIN_K, 0);
+        ng_tot_cnt.assign(NGRAM_BASINS, 0);
+        word_total_out.assign(V, 0.0);
+        word_class.resize(V);
+        for (int v = 0; v < V; ++v) word_class[v] = v % K_top;
+        p_uni.assign(V, 1.0 / static_cast<double>(V));
+        rebuild_hub_roles();
+    }
+
+    void rebuild_hub_roles() {
+        hub_role.assign(V, 0);
+        std::vector<std::pair<double, int>> freq_list;
+        freq_list.reserve(V);
+        for (int v = 0; v < V; ++v) freq_list.push_back({word_total_out[v], v});
+        int top_n = std::min(24, V);
+        std::partial_sort(freq_list.begin(), freq_list.begin() + top_n, freq_list.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (int r = 0; r < top_n; ++r) {
+            hub_role[freq_list[r].second] = (r % 2 == 0) ? -1 : +1;
+        }
+    }
+
+    bool load_pmad(const std::string& path, const std::string& label = "") {
+        std::ifstream fin(path, std::ios::binary);
+        uint32_t magic = 0;
+        if (!fin.is_open() ||
+            !fin.read(reinterpret_cast<char*>(&magic), sizeof(magic)) || magic != 0x504D4144u ||
+            !fin.read(reinterpret_cast<char*>(&V), sizeof(V)) ||
+            !fin.read(reinterpret_cast<char*>(&N_osc), sizeof(N_osc))) {
+            return false;
+        }
+        N_spin = std::max(8, N_osc / 4);
+        if (!read_vec(fin, word_spin) || !read_vec(fin, expert_spin) ||
+            !read_vec(fin, sideband_rot) || !read_vec(fin, exp_sb_rot) || !read_vec(fin, skip_sb_rot) ||
+            !read_vec(fin, class_trans) || !read_vec(fin, class_row_sum) ||
+            !read_vec(fin, class_rep_tok) || !read_vec(fin, class_rep_prob) ||
+            !read_vec(fin, adj_row_ptr) || !read_vec(fin, adj_tok) || !read_vec(fin, adj_weight) ||
+            !read_vec(fin, ng_tok) || !read_vec(fin, ng_cnt) || !read_vec(fin, ng_tot_cnt) ||
+            !read_vec(fin, word_total_out) || !read_vec(fin, word_class) || !read_vec(fin, p_uni)) {
+            return false;
+        }
+        exp_edge_mask.assign(adj_tok.size(), 0xFFu);
+        K_top = static_cast<int>(class_row_sum.size());
+        name = label.empty() ? path : label;
+        rebuild_hub_roles();
+        episode_bank.clear();
+        uint32_t ep_magic = 0;
+        uint64_t n_ep = 0;
+        if (fin.read(reinterpret_cast<char*>(&ep_magic), sizeof(ep_magic)) && ep_magic == 0x45504953u && fin.read(reinterpret_cast<char*>(&n_ep), sizeof(n_ep))) {
+           episode_bank.resize(static_cast<size_t>(n_ep));
+           for (size_t i = 0; i < episode_bank.size(); ++i) {
+               read_vec(fin, episode_bank[i].attr_spin);
+               read_vec(fin, episode_bank[i].tokens);
+           }
+        }
+
+        return true;
+    }
+
+    bool save_pmad(const std::string& path) const {
+        std::ofstream fout(path, std::ios::binary);
+        if (!fout.is_open()) return false;
+        uint32_t magic = 0x504D4144u;
+        fout.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
+        fout.write(reinterpret_cast<const char*>(&V), sizeof(V));
+        fout.write(reinterpret_cast<const char*>(&N_osc), sizeof(N_osc));
+        write_vec(fout, word_spin); write_vec(fout, expert_spin);
+        write_vec(fout, sideband_rot); write_vec(fout, exp_sb_rot); write_vec(fout, skip_sb_rot);
+        write_vec(fout, class_trans); write_vec(fout, class_row_sum);
+        write_vec(fout, class_rep_tok); write_vec(fout, class_rep_prob);
+        write_vec(fout, adj_row_ptr); write_vec(fout, adj_tok); write_vec(fout, adj_weight);
+        write_vec(fout, ng_tok); write_vec(fout, ng_cnt); write_vec(fout, ng_tot_cnt);
+        write_vec(fout, word_total_out); write_vec(fout, word_class); write_vec(fout, p_uni);
+        uint32_t ep_magic = 0x45504953u; // "EPIS"
+        uint64_t n_ep = static_cast<uint64_t>(episode_bank.size());
+        fout.write(reinterpret_cast<const char*>(&ep_magic), sizeof(ep_magic));
+        fout.write(reinterpret_cast<const char*>(&n_ep), sizeof(n_ep));
+        for (const auto& ep : episode_bank) {
+            write_vec(fout, ep.attr_spin);
+            write_vec(fout, ep.tokens);
+        }
+
+        return true;
+    }
+
+    void record_basin(int b_idx, int v) {
+        if (ng_tot_cnt[b_idx] < 65000) ng_tot_cnt[b_idx]++;
+        size_t base = static_cast<size_t>(b_idx) * BASIN_K;
+        for (int r = 0; r < BASIN_K; ++r) {
+            if (ng_tok[base + r] == v) {
+                if (ng_cnt[base + r] < 65000) ng_cnt[base + r]++;
+                while (r > 0 && ng_cnt[base + r] > ng_cnt[base + r - 1]) {
+                    std::swap(ng_tok[base + r], ng_tok[base + r - 1]);
+                    std::swap(ng_cnt[base + r], ng_cnt[base + r - 1]);
+                    --r;
+                }
+                return;
+            }
+        }
+        for (int r = 0; r < BASIN_K; ++r) {
+            if (ng_tok[base + r] == -1) {
+                ng_tok[base + r] = v;
+                ng_cnt[base + r] = 1;
+                return;
+            }
+        }
+        size_t last = base + (BASIN_K - 1);
+        if (ng_cnt[last] > 1) {
+            ng_cnt[last]--;
+        } else {
+            ng_tok[last] = v;
+            ng_cnt[last] = 1;
+        }
+    }
+
+    void route_top2_experts(const std::vector<Quat>& ctx_q, int& e1, int& e2, double& pi1, double& pi2) const {
+        int best1 = 0, best2 = 1;
+        double s1 = -1e30, s2 = -1e30;
+        const double inv_Nspin = 1.0 / static_cast<double>(N_spin);
+        for (int e = 0; e < N_EXP; ++e) {
+            const Quat* eq = &expert_spin[e * N_spin];
+            double acc = 0.0;
+            for (int j = 0; j < N_spin; ++j) {
+                double d = ctx_q[j].w * eq[j].w + ctx_q[j].x * eq[j].x +
+                           ctx_q[j].y * eq[j].y + ctx_q[j].z * eq[j].z;
+                acc += std::abs(d);
+            }
+            double sc = acc * inv_Nspin;
+            if (sc > s1) { s2 = s1; best2 = best1; s1 = sc; best1 = e; }
+            else if (sc > s2) { s2 = sc; best2 = e; }
+        }
+        e1 = best1; e2 = best2;
+        double w2 = std::exp(14.0 * (s2 - s1));
+        double inv_w = 1.0 / (1.0 + w2);
+        pi1 = inv_w;
+        pi2 = w2 * inv_w;
+    }
+
+    // Recomputes quotient classes, class transitions, and class representatives from current word_spin & CSR
+    void rebuild_quotient_classes() {
+        std::vector<Quat> class_spin(K_top * N_spin);
+        for (int c = 0; c < K_top; ++c) {
+            for (int j = 0; j < N_spin; ++j) {
+                double ang = 2.0 * M_PI * static_cast<double>(((j % 16) + 1) * c) / static_cast<double>(K_top);
+                class_spin[c * N_spin + j] = {std::cos(0.5 * ang), std::sin(0.5 * ang), 0.0, 0.0};
+            }
+        }
+        const double eta_cent = 0.06;
+        for (int pass_c = 0; pass_c < 2; ++pass_c) {
+            for (int v = 0; v < V; ++v) {
+                if (word_total_out[v] <= 0.0 && p_uni[v] <= (1.0 / V)) continue;
+                const Quat* vq = &word_spin[static_cast<size_t>(v) * N_spin];
+                double best_ov = -1e30;
+                int best_c = 0;
+                for (int c = 0; c < K_top; ++c) {
+                    const Quat* cq = &class_spin[c * N_spin];
+                    double ov = 0.0;
+                    for (int j = 0; j < N_spin; ++j) {
+                        double d = vq[j].w * cq[j].w + vq[j].x * cq[j].x + vq[j].y * cq[j].y + vq[j].z * cq[j].z;
+                        ov += d * d;
+                    }
+                    if (ov > best_ov) { best_ov = ov; best_c = c; }
+                }
+                word_class[v] = best_c;
+                Quat* wcq = &class_spin[best_c * N_spin];
+                for (int j = 0; j < N_spin; ++j) wcq[j] = q_slerp_lin(wcq[j], vq[j], eta_cent);
+            }
+        }
+
+        class_trans.assign(K_top * K_top, 0.05);
+        class_row_sum.assign(K_top, 0.05 * K_top);
+        for (int u = 0; u < V; ++u) {
+            int cu = word_class[u];
+            for (uint32_t idx = adj_row_ptr[u]; idx < adj_row_ptr[u + 1]; ++idx) {
+                int cv = word_class[adj_tok[idx]];
+                double w = adj_weight[idx];
+                class_trans[cu * K_top + cv] += w;
+                class_row_sum[cu] += w;
+            }
+        }
+
+        std::vector<std::vector<std::pair<double, int>>> class_members(K_top);
+        for (int v = 0; v < V; ++v) {
+            if (p_uni[v] > 0.0) class_members[word_class[v]].push_back({p_uni[v], v});
+        }
+        class_rep_tok.assign(K_top * K_CLASS_REP, -1);
+        class_rep_prob.assign(K_top * K_CLASS_REP, 0.0);
+        for (int c = 0; c < K_top; ++c) {
+            auto& mem = class_members[c];
+            int keep = std::min(K_CLASS_REP, static_cast<int>(mem.size()));
+            if (keep > 0) {
+                std::partial_sort(mem.begin(), mem.begin() + keep, mem.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                double c_mass = 0.0;
+                for (const auto& pr : mem) c_mass += pr.first;
+                for (int k = 0; k < keep; ++k) {
+                    class_rep_tok[c * K_CLASS_REP + k] = mem[k].second;
+                    class_rep_prob[c * K_CLASS_REP + k] = mem[k].first / std::max(1e-12, c_mass);
+                }
+            }
+        }
+    }
+
+    // Online expert-mask overlay alongside online_bigrams
+    std::unordered_map<uint64_t, uint8_t> online_edge_exp;
+
+    void flush_online_to_csr(int max_k = 128) {
+        if (online_bigrams.empty()) {
+            if (exp_edge_mask.size() != adj_tok.size()) exp_edge_mask.assign(adj_tok.size(), 0xFFu);
+            return;
+        }
+        struct EdgeItem { double w; int tok; uint8_t mask; };
+        std::vector<std::vector<EdgeItem>> rows(V);
+        for (int u = 0; u < V; ++u) {
+            for (uint32_t idx = adj_row_ptr[u]; idx < adj_row_ptr[u + 1]; ++idx) {
+                uint8_t m = (idx < exp_edge_mask.size()) ? exp_edge_mask[idx] : 0xFFu;
+                rows[u].push_back({adj_weight[idx], adj_tok[idx], m});
+            }
+        }
+        for (const auto& kv : online_bigrams) {
+            int u = static_cast<int>(kv.first >> 32);
+            int v = static_cast<int>(kv.first & 0xFFFFFFFFu);
+            if (u < 0 || u >= V || v < 0 || v >= V) continue;
+            uint8_t em = online_edge_exp.count(kv.first) ? online_edge_exp[kv.first] : 0xFFu;
+            bool merged = false;
+            for (auto& item : rows[u]) {
+                if (item.tok == v) {
+                    item.w += kv.second;
+                    item.mask |= em;
+                    merged = true;
+                    break;
+                }
+            }
+            if (!merged) rows[u].push_back({kv.second, v, em});
+        }
+        online_bigrams.clear();
+        online_edge_exp.clear();
+
+        adj_row_ptr.assign(V + 1, 0);
+        adj_tok.clear();
+        adj_weight.clear();
+        exp_edge_mask.clear();
+        std::vector<double> uni(V, 0.05);
+        for (int u = 0; u < V; ++u) {
+            adj_row_ptr[u] = static_cast<uint32_t>(adj_tok.size());
+            auto& r = rows[u];
+            if (static_cast<int>(r.size()) > max_k) {
+                std::partial_sort(r.begin(), r.begin() + max_k, r.end(),
+                                  [](const auto& a, const auto& b) { return a.w > b.w; });
+                r.resize(max_k);
+            } else {
+                std::sort(r.begin(), r.end(),
+                          [](const auto& a, const auto& b) { return a.w > b.w; });
+            }
+            for (const auto& item : r) {
+                adj_tok.push_back(item.tok);
+                adj_weight.push_back(item.w);
+                exp_edge_mask.push_back(item.mask);
+                uni[item.tok] += item.w;
+            }
+        }
+        adj_row_ptr[V] = static_cast<uint32_t>(adj_tok.size());
+        double tot_u = std::accumulate(uni.begin(), uni.end(), 0.0);
+        for (int v = 0; v < V; ++v) p_uni[v] = uni[v] / tot_u;
+    }
+
+    void ingest_tokens(const std::vector<int>& tokens, double boost_weight = 1.0) {
+        if (tokens.size() < 2) return;
+
+        std::vector<Quat> exp_sb_sum(N_EXP * N_spin, {0.0, 0.0, 0.0, 0.0});
+        std::vector<Quat> skip_sb_sum(N_EXP * N_spin, {0.0, 0.0, 0.0, 0.0});
+        std::vector<Quat> sideband_sum(K_top * N_spin, {0.0, 0.0, 0.0, 0.0});
+        for (int i = 0; i < N_EXP * N_spin; ++i) {
+            exp_sb_sum[i]  = exp_sb_rot[i];
+            skip_sb_sum[i] = skip_sb_rot[i];
+        }
+        for (int i = 0; i < K_top * N_spin; ++i) {
+            sideband_sum[i] = sideband_rot[i];
+        }
+
+        std::vector<Quat> stack_spin(18 * N_spin, {1.0, 0.0, 0.0, 0.0});
+        std::array<int, 18> stack_opener{};
+        int stack_depth = 0;
+        double phi_depth = 0.0; // bench_14 continuous phase-winding depth coordinate
+        const double d_theta_d = 2.0 * M_PI / 20.0;
+
+        std::vector<Quat> fast_q(N_spin, {1.0, 0.0, 0.0, 0.0});
+        std::vector<Quat> slow_q(N_spin, {1.0, 0.0, 0.0, 0.0});
+        std::vector<Quat> comp_q(N_spin, {1.0, 0.0, 0.0, 0.0});
+        std::array<int, 16> hist{};
+
+        const double a_fast = 0.15, a_slow = 0.98, mix_slow = 0.35;
+        const double eta_pos = 0.05, eta_neg = 0.015, eta_exp = 0.008;
+        std::vector<Quat> query_snapshot_q;
+        
+        for (size_t t = 0; t + 1 < tokens.size(); ++t) {
+            int u = std::max(0, std::min(V - 1, tokens[t]));
+            int v = std::max(0, std::min(V - 1, tokens[t + 1]));
+            for (int k = 15; k >= 1; --k) hist[k] = hist[k - 1];
+            hist[0] = u;
+
+            uint32_t u_beg = adj_row_ptr[u];
+            uint32_t u_end = adj_row_ptr[u + 1];
+            int v_neg = (u_beg < u_end) ? adj_tok[u_beg] : -1;
+            if (v_neg == v) v_neg = (u_beg + 1 < u_end) ? adj_tok[u_beg + 1] : -1;
+
+            bool known_top = false;
+            for (uint32_t idx = u_beg; idx < std::min(u_end, u_beg + 4); ++idx) {
+                if (adj_tok[idx] == v) { known_top = true; break; }
+            }
+            double step_gain = boost_weight * (known_top ? 1.0 : 2.5);
+
+            Quat* vq = &word_spin[static_cast<size_t>(v) * N_spin];
+            Quat* uq = &word_spin[static_cast<size_t>(u) * N_spin];
+
+            // bench_14 Phase-Winding LIFO Stack Push/Pop
+            int role = hub_role[u];
+            if (role == +1 && stack_depth < 16) {
+                stack_depth++;
+                phi_depth += d_theta_d;
+                stack_opener[stack_depth] = u;
+                std::copy(slow_q.begin(), slow_q.end(), &stack_spin[stack_depth * N_spin]);
+            } else if (role == -1 && stack_depth > 0) {
+                const Quat* parent_q = &stack_spin[stack_depth * N_spin];
+                for (int j = 0; j < N_spin; ++j) slow_q[j] = q_slerp_lin(slow_q[j], parent_q[j], 0.50);
+                stack_depth--;
+                phi_depth = std::max(0.0, phi_depth - d_theta_d);
+            }
+
+            double eff_eta_pos = std::min(0.15, eta_pos * step_gain);
+            for (int j = 0; j < N_spin; ++j) {
+                Quat target_q = q_slerp_lin(fast_q[j], slow_q[j], mix_slow);
+                vq[j] = q_slerp_lin(vq[j], target_q, eff_eta_pos);
+                uq[j] = q_slerp_lin(uq[j], vq[j], 0.5 * eff_eta_pos);
+                fast_q[j] = q_slerp_lin(q_mul(uq[j], fast_q[j]), uq[j], 1.0 - a_fast);
+                slow_q[j] = q_slerp_lin(slow_q[j], q_mul(uq[j], slow_q[j]), 1.0 - a_slow);
+                comp_q[j] = q_slerp_lin(fast_q[j], slow_q[j], mix_slow);
+            }
+            
+            if (query_snapshot_q.empty() && t >= 5 && t <= 20) {
+               query_snapshot_q = slow_q;
+            }
+
+            if (v_neg >= 0 && v_neg != v) {
+                Quat* nq = &word_spin[static_cast<size_t>(v_neg) * N_spin];
+                for (int j = 0; j < N_spin; ++j) {
+                    Quat target_q = comp_q[j];
+                    nq[j] = q_norm({
+                        (1.0 + eta_neg) * nq[j].w - eta_neg * target_q.w,
+                        (1.0 + eta_neg) * nq[j].x - eta_neg * target_q.x,
+                        (1.0 + eta_neg) * nq[j].y - eta_neg * target_q.y,
+                        (1.0 + eta_neg) * nq[j].z - eta_neg * target_q.z
+                    });
+                }
+            }
+
+            int e1 = 0, e2 = 1;
+            double pi1 = 0.5, pi2 = 0.5;
+            route_top2_experts(comp_q, e1, e2, pi1, pi2);
+
+            // bench_12 State-Routed Generator Bitmask per CSR edge
+            uint8_t exp_mask = static_cast<uint8_t>(1u << e1);
+            if (pi2 > 0.25) exp_mask |= static_cast<uint8_t>(1u << e2);
+
+            word_total_out[u] += step_gain;
+            uint64_t edge_key = (static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(v);
+            online_bigrams[edge_key] += step_gain;
+            online_edge_exp[edge_key] |= exp_mask;
+
+            Quat* eq1 = &expert_spin[e1 * N_spin];
+            for (int j = 0; j < N_spin; ++j) eq1[j] = q_slerp_lin(eq1[j], comp_q[j], eta_exp * pi1);
+
+            int basin_reps = (step_gain >= 2.0) ? 3 : 1;
+            uint32_t h_roll = static_cast<uint32_t>(hist[0]) * 2654435761u;
+            int max_ord = std::min(5, static_cast<int>(t) + 1);
+            for (int ord = 2; ord <= max_ord; ++ord) {
+                h_roll = (h_roll * 1315423911u) ^ (static_cast<uint32_t>(hist[ord - 1]) * 2246822519u + static_cast<uint32_t>(ord));
+                if (ord >= 3) {
+                    for (int rep = 0; rep < basin_reps; ++rep) {
+                        record_basin(static_cast<int>(h_roll & (NGRAM_BASINS - 1)), v);
+                        uint32_t h_moe1 = h_roll ^ (static_cast<uint32_t>(e1 + 1) * 0x9e3779b9u);
+                        record_basin(static_cast<int>(h_moe1 & (NGRAM_BASINS - 1)), v);
+                        if (pi2 > 0.25) {
+                            uint32_t h_moe2 = h_roll ^ (static_cast<uint32_t>(e2 + 1) * 0x9e3779b9u);
+                            record_basin(static_cast<int>(h_moe2 & (NGRAM_BASINS - 1)), v);
+                        }
+                    }
+                }
+            }
+            if (t >= 2) {
+                uint32_t h_skip1 = (static_cast<uint32_t>(hist[2]) * 1597334677u) ^
+                                   (static_cast<uint32_t>(hist[0]) * 2654435761u) ^ 0x9e3779b9u;
+                record_basin(static_cast<int>(h_skip1 & (NGRAM_BASINS - 1)), v);
+
+                int cu = word_class[u];
+                const Quat* q0 = &word_spin[static_cast<size_t>(hist[0]) * N_spin];
+                const Quat* q1 = &word_spin[static_cast<size_t>(hist[1]) * N_spin];
+                const Quat* q2 = &word_spin[static_cast<size_t>(hist[2]) * N_spin];
+                const Quat* qv = &word_spin[static_cast<size_t>(v) * N_spin];
+                for (int j = 0; j < N_spin; ++j) {
+                    Quat psi = q_mul(q_mul(q0[j], q_conj(q1[j])), q2[j]);
+                    Quat rot = q_mul(qv[j], q_conj(psi));
+                    Quat& acc_e = exp_sb_sum[e1 * N_spin + j];
+                    double sgn_e = (acc_e.w * rot.w + acc_e.x * rot.x + acc_e.y * rot.y + acc_e.z * rot.z < 0.0) ? -1.0 : 1.0;
+                    acc_e.w += sgn_e * pi1 * rot.w; acc_e.x += sgn_e * pi1 * rot.x;
+                    acc_e.y += sgn_e * pi1 * rot.y; acc_e.z += sgn_e * pi1 * rot.z;
+
+                    Quat& acc_c = sideband_sum[cu * N_spin + j];
+                    double sgn_c = (acc_c.w * rot.w + acc_c.x * rot.x + acc_c.y * rot.y + acc_c.z * rot.z < 0.0) ? -1.0 : 1.0;
+                    acc_c.w += sgn_c * rot.w; acc_c.x += sgn_c * rot.x;
+                    acc_c.y += sgn_c * rot.y; acc_c.z += sgn_c * rot.z;
+                }
+            }
+            if (t >= 12) {
+                uint32_t h_log_skip = (static_cast<uint32_t>(hist[12]) * 2246822519u) ^
+                                      (static_cast<uint32_t>(hist[4]) * 1597334677u) ^
+                                      (static_cast<uint32_t>(hist[0]) * 2654435761u) ^ 0x85ebca6bu;
+                record_basin(static_cast<int>(h_log_skip & (NGRAM_BASINS - 1)), v);
+
+                const Quat* q0  = &word_spin[static_cast<size_t>(hist[0]) * N_spin];
+                const Quat* q4  = &word_spin[static_cast<size_t>(hist[4]) * N_spin];
+                const Quat* q12 = &word_spin[static_cast<size_t>(hist[12]) * N_spin];
+                const Quat* qv  = &word_spin[static_cast<size_t>(v) * N_spin];
+                for (int j = 0; j < N_spin; ++j) {
+                    Quat psi_skip = q_mul(q_mul(q0[j], q_conj(q4[j])), q12[j]);
+                    Quat rot_skip = q_mul(qv[j], q_conj(psi_skip));
+                    Quat& acc = skip_sb_sum[e1 * N_spin + j];
+                    double sgn = (acc.w * rot_skip.w + acc.x * rot_skip.x + acc.y * rot_skip.y + acc.z * rot_skip.z < 0.0) ? -1.0 : 1.0;
+                    acc.w += sgn * pi1 * rot_skip.w; acc.x += sgn * pi1 * rot_skip.x;
+                    acc.y += sgn * pi1 * rot_skip.y; acc.z += sgn * pi1 * rot_skip.z;
+                }
+            }
+            if (stack_depth > 0 && stack_opener[stack_depth] != u) {
+                uint32_t wind_bin = static_cast<uint32_t>(std::round(phi_depth / d_theta_d));
+                uint32_t h_stk = (static_cast<uint32_t>(stack_opener[stack_depth]) * 2971215073u) ^
+                                 (wind_bin * 1640531513u) ^
+                                 (static_cast<uint32_t>(u) * 2654435761u) ^ 0x517cc1b7u;
+                record_basin(static_cast<int>(h_stk & (NGRAM_BASINS - 1)), v);
+            }
+        }
+
+        for (int e = 0; e < N_EXP; ++e) {
+            for (int j = 0; j < N_spin; ++j) {
+                exp_sb_rot[e * N_spin + j]  = q_norm(exp_sb_sum[e * N_spin + j]);
+                skip_sb_rot[e * N_spin + j] = q_norm(skip_sb_sum[e * N_spin + j]);
+            }
+        }
+        for (int c = 0; c < K_top; ++c) {
+            for (int j = 0; j < N_spin; ++j) {
+                sideband_rot[c * N_spin + j] = q_norm(sideband_sum[c * N_spin + j]);
+            }
+        }
+        
+        
+        // Store question-phase slow_q attractor & token sequence in bench_9 associative bank
+        if (tokens.size() >= 4 && tokens.size() <= 512) {
+            AssociativeEpisode ep;
+            ep.attr_spin = query_snapshot_q.empty() ? slow_q : query_snapshot_q;
+            ep.tokens.reserve(tokens.size());
+            for (int raw_tok : tokens) {
+                ep.tokens.push_back(std::max(0, std::min(V - 1, raw_tok)));
+            }
+            episode_bank.push_back(std::move(ep));
+            if (episode_bank.size() > 2048) {
+                episode_bank.erase(episode_bank.begin());
+            }
+        }
+
+        flush_online_to_csr(128);
+        rebuild_quotient_classes();
+        rebuild_hub_roles();
+    }
+
+
+
+    // Causal step combining full bench_19 (14.0 PPL) + bench_12 state-routed CSR
+    // + bench_13 concept-drift turn reset + bench_14 phase-winding LIFO stack
+    void step_and_score(SessionState& st, int raw_u,
+                        std::vector<int>& out_cand_ids,
+                        std::vector<double>& out_cand_probs,
+                        double& out_uni_scale) const {
+        int u = std::max(0, std::min(V - 1, raw_u));
+        int t = st.t;
+        const double inv_Nspin = 1.0 / static_cast<double>(N_spin);
+        const double d_theta_d = 2.0 * M_PI / 20.0;
+
+        for (int k = 15; k >= 1; --k) st.hist[k] = st.hist[k - 1];
+        st.hist[0] = u;
+
+        const Quat* uq = &word_spin[static_cast<size_t>(u) * N_spin];
+
+        // bench_13: Sensory phase alignment C_t -> concept-drift forgetting gate at turn boundaries
+        double cur_align = 1.0;
+        if (t > 0) {
+            double al_sum = 0.0;
+            for (int j = 0; j < N_spin; ++j) {
+                al_sum += std::abs(st.composite_q[j].w * uq[j].w + st.composite_q[j].x * uq[j].x +
+                                   st.composite_q[j].y * uq[j].y + st.composite_q[j].z * uq[j].z);
+            }
+            cur_align = al_sum * inv_Nspin;
+        }
+        const double eff_a_slow = (t >= 2 && cur_align < 0.45 && st.prev_align < 0.45) ? 0.75 : 0.98;
+        st.prev_align = cur_align;
+
+        // bench_14: Phase-winding LIFO stack push/pop
+        int role = hub_role[u];
+        if (role == +1 && st.stack_depth < 16) {
+            st.stack_depth++;
+            st.phi_depth += d_theta_d;
+            st.stack_opener[st.stack_depth] = u;
+            std::copy(st.slow_q.begin(), st.slow_q.end(), &st.stack_spin[st.stack_depth * N_spin]);
+        } else if (role == -1 && st.stack_depth > 0) {
+            const Quat* parent_q = &st.stack_spin[st.stack_depth * N_spin];
+            for (int j = 0; j < N_spin; ++j) {
+                st.slow_q[j] = q_slerp_lin(st.slow_q[j], parent_q[j], 0.50);
+            }
+            st.stack_depth--;
+            st.phi_depth = std::max(0.0, st.phi_depth - d_theta_d);
+        }
+
+        for (int j = 0; j < N_spin; ++j) {
+            st.fast_q[j] = q_slerp_lin(q_mul(uq[j], st.fast_q[j]), uq[j], 0.85);
+            st.slow_q[j] = q_slerp_lin(st.slow_q[j], q_mul(uq[j], st.slow_q[j]), 1.0 - eff_a_slow);
+            st.composite_q[j] = q_slerp_lin(st.fast_q[j], st.slow_q[j], 0.35);
+        }
+
+        int e1 = 0, e2 = 1;
+        double pi1 = 0.5, pi2 = 0.5;
+        route_top2_experts(st.composite_q, e1, e2, pi1, pi2);
+
+        int cu = word_class[u];
+        if (t >= 2) {
+            const Quat* q1 = &word_spin[static_cast<size_t>(st.hist[1]) * N_spin];
+            const Quat* q2 = &word_spin[static_cast<size_t>(st.hist[2]) * N_spin];
+            const Quat* sb_r = &sideband_rot[cu * N_spin];
+            const Quat* moe_r1 = &exp_sb_rot[e1 * N_spin];
+            const Quat* moe_r2 = &exp_sb_rot[e2 * N_spin];
+            for (int j = 0; j < N_spin; ++j) {
+                Quat psi = q_mul(q_mul(uq[j], q_conj(q1[j])), q2[j]);
+                st.pred_sb_q[j] = q_mul(sb_r[j], psi);
+                st.pred_moe_sb_q[j] = q_mul(q_slerp_lin(moe_r1[j], moe_r2[j], pi2), psi);
+            }
+        }
+        if (t >= 12) {
+            const Quat* q4 = &word_spin[static_cast<size_t>(st.hist[4]) * N_spin];
+            const Quat* q12 = &word_spin[static_cast<size_t>(st.hist[12]) * N_spin];
+            const Quat* skip_r1 = &skip_sb_rot[e1 * N_spin];
+            const Quat* skip_r2 = &skip_sb_rot[e2 * N_spin];
+            for (int j = 0; j < N_spin; ++j) {
+                Quat psi_skip = q_mul(q_mul(uq[j], q_conj(q4[j])), q12[j]);
+                st.pred_skip_sb_q[j] = q_mul(q_slerp_lin(skip_r1[j], skip_r2[j], pi2), psi_skip);
+            }
+        }
+
+        constexpr int MAX_EXTRA = 256;
+        std::array<int, MAX_EXTRA> extra_toks{};
+        std::array<double, MAX_EXTRA> extra_boosts{};
+        int n_extra = 0;
+        double max_lock_coh = 0.0;
+
+        auto query_basin = [&](int b_idx, double gain, double omega_ord) {
+            double tot_ng = static_cast<double>(ng_tot_cnt[b_idx]);
+            if (tot_ng >= 2.0) {
+                size_t base = static_cast<size_t>(b_idx) * BASIN_K;
+                double tot_sq = tot_ng * tot_ng;
+                double rg_filter = tot_sq / (tot_sq + omega_ord * omega_ord);
+                double dom_ratio = static_cast<double>(ng_cnt[base]) / tot_ng;
+                max_lock_coh = std::max(max_lock_coh, rg_filter * dom_ratio);
+                for (int r = 0; r < BASIN_K; ++r) {
+                    int vr = ng_tok[base + r];
+                    if (vr < 0 || n_extra >= MAX_EXTRA) break;
+                    double rank_share = static_cast<double>(ng_cnt[base + r]) / tot_ng;
+                    double rank_decay = 1.0 / (1.0 + 0.35 * static_cast<double>(r));
+                    extra_toks[n_extra] = vr;
+                    extra_boosts[n_extra] = 1.0 + gain * rank_decay * rg_filter * rank_share;
+                    n_extra++;
+                }
+            }
+        };
+
+        auto query_fast_basin = [&](uint32_t h_key, double gain) {
+            int f_idx = static_cast<int>(h_key & (SessionState::FAST_BASINS - 1));
+            double tot_f = static_cast<double>(st.fast_tot_cnt[f_idx]);
+            if (tot_f >= 1.0 && st.fast_top1_tok[f_idx] >= 0 && n_extra < MAX_EXTRA) {
+                double conf_f = tot_f / (tot_f + 1.5);
+                double dom_f = static_cast<double>(st.fast_top1_cnt[f_idx]) / tot_f;
+                extra_toks[n_extra] = st.fast_top1_tok[f_idx];
+                extra_boosts[n_extra] = 1.0 + gain * conf_f * dom_f;
+                n_extra++;
+            }
+        };
+
+        constexpr double omega_schedule[6] = {0.0, 0.0, 2.0, 3.0, 6.0, 10.0};
+        uint32_t h_roll = static_cast<uint32_t>(st.hist[0]) * 2654435761u;
+        query_fast_basin(h_roll, 2.4);
+        int max_ord = std::min(5, t + 1);
+        for (int ord = 2; ord <= max_ord; ++ord) {
+            h_roll = (h_roll * 1315423911u) ^ (static_cast<uint32_t>(st.hist[ord - 1]) * 2246822519u + static_cast<uint32_t>(ord));
+            if (ord >= 3) {
+                double omega_ord = omega_schedule[ord];
+                query_basin(static_cast<int>(h_roll & (NGRAM_BASINS - 1)), 1.35 * static_cast<double>(ord - 1), omega_ord);
+                query_fast_basin(h_roll, 3.2 * static_cast<double>(ord - 1));
+                uint32_t h_moe1 = h_roll ^ (static_cast<uint32_t>(e1 + 1) * 0x9e3779b9u);
+                query_basin(static_cast<int>(h_moe1 & (NGRAM_BASINS - 1)), 1.65 * pi1 * static_cast<double>(ord - 1), omega_ord);
+                if (pi2 > 0.25) {
+                    uint32_t h_moe2 = h_roll ^ (static_cast<uint32_t>(e2 + 1) * 0x9e3779b9u);
+                    query_basin(static_cast<int>(h_moe2 & (NGRAM_BASINS - 1)), 1.65 * pi2 * static_cast<double>(ord - 1), omega_ord);
+                }
+            }
+        }
+        if (t >= 2) {
+            uint32_t h_skip1 = (static_cast<uint32_t>(st.hist[2]) * 1597334677u) ^
+                               (static_cast<uint32_t>(st.hist[0]) * 2654435761u) ^ 0x9e3779b9u;
+            query_basin(static_cast<int>(h_skip1 & (NGRAM_BASINS - 1)), 2.2, 5.0);
+        }
+        if (t >= 12) {
+            uint32_t h_log_skip = (static_cast<uint32_t>(st.hist[12]) * 2246822519u) ^
+                                  (static_cast<uint32_t>(st.hist[4]) * 1597334677u) ^
+                                  (static_cast<uint32_t>(st.hist[0]) * 2654435761u) ^ 0x85ebca6bu;
+            query_basin(static_cast<int>(h_log_skip & (NGRAM_BASINS - 1)), 2.0, 8.0);
+        }
+        // bench_14 + bench_19: Phase-winding LIFO stack-conditioned basin query
+        if (st.stack_depth > 0 && st.stack_opener[st.stack_depth] != u) {
+            uint32_t wind_bin = static_cast<uint32_t>(std::round(st.phi_depth / d_theta_d));
+            uint32_t h_stk = (static_cast<uint32_t>(st.stack_opener[st.stack_depth]) * 2971215073u) ^
+                             (wind_bin * 1640531513u) ^
+                             (static_cast<uint32_t>(u) * 2654435761u) ^ 0x517cc1b7u;
+            query_basin(static_cast<int>(h_stk & (NGRAM_BASINS - 1)), 2.0, 6.0);
+        }
+
+        // Episodic Entity Cache (bench_18 / bench_19)
+        std::array<int, 24> ep_toks{};
+        std::array<double, 24> ep_weights{};
+        int n_ep = 0;
+        double ep_sum_w = 0.0;
+        int ep_lookback = std::min(t, SessionState::EP_WIN);
+        for (int dt = 1; dt <= ep_lookback; ++dt) {
+            int ev = st.ep_ring[(t - dt) & (SessionState::EP_WIN - 1)];
+            if (ev < 0 || ev == u || p_uni[ev] >= 0.008) continue;
+            double w_rec = std::exp(-static_cast<double>(dt) / 24.0);
+            const Quat* evq = &word_spin[static_cast<size_t>(ev) * N_spin];
+            double spin_ov = 0.0;
+            for (int j = 0; j < N_spin; ++j) {
+                spin_ov += std::abs(st.slow_q[j].w * evq[j].w + st.slow_q[j].x * evq[j].x +
+                                    st.slow_q[j].y * evq[j].y + st.slow_q[j].z * evq[j].z);
+            }
+            double w_ep = w_rec * std::exp(1.5 * (spin_ov * inv_Nspin));
+            bool found = false;
+            for (int i = 0; i < n_ep; ++i) {
+                if (ep_toks[i] == ev) { ep_weights[i] += w_ep; ep_sum_w += w_ep; found = true; break; }
+            }
+            if (!found && n_ep < 24) { ep_toks[n_ep] = ev; ep_weights[n_ep] = w_ep; ep_sum_w += w_ep; n_ep++; }
+        }
+
+        // Full-Window 1024-Gram Kuramoto Associative Induction Head (bench_19)
+        std::array<int, 32> ind_toks{};
+        std::array<double, 32> ind_weights{};
+        int n_ind = 0;
+        double ind_sum_w = 0.0;
+        double max_ind_res = 0.0;
+        int best_prefix_len = 0;
+        int ind_lookback = std::min(t, SessionState::IND_WIN - 1);
+        for (int dt = 2; dt <= ind_lookback; ++dt) {
+            int slot_prev = (t - dt) & (SessionState::IND_WIN - 1);
+            int slot_succ = (t - dt + 1) & (SessionState::IND_WIN - 1);
+            int x_prev = st.ind_tok_ring[slot_prev];
+            int x_succ = st.ind_tok_ring[slot_succ];
+            if (x_prev < 0 || x_succ < 0 || x_prev != u) continue;
+
+            int prefix_len = 1;
+            int max_k = std::min({1024, t + 1, ind_lookback - dt + 1});
+            while (prefix_len < max_k &&
+                   st.ind_tok_ring[(t - dt - prefix_len) & (SessionState::IND_WIN - 1)] ==
+                   st.ind_tok_ring[(t - prefix_len) & (SessionState::IND_WIN - 1)]) {
+                prefix_len++;
+            }
+            best_prefix_len = std::max(best_prefix_len, prefix_len);
+
+            const Quat* q_past = &st.ctx_ring[slot_prev * N_spin];
+            double ctx_ov = 0.0;
+            for (int j = 0; j < N_spin; ++j) {
+                ctx_ov += std::abs(st.composite_q[j].w * q_past[j].w + st.composite_q[j].x * q_past[j].x +
+                                   st.composite_q[j].y * q_past[j].y + st.composite_q[j].z * q_past[j].z);
+            }
+            double r_ctx = ctx_ov * inv_Nspin;
+            double prefix_mult = std::ldexp(1.0, std::min(60, 2 * (prefix_len - 1)));
+            double prefix_conf = (prefix_len >= 2) ? 1.0 : 0.75;
+            double w_ind = prefix_mult * std::exp(-static_cast<double>(dt) / 320.0) * std::exp(8.0 * (r_ctx - 0.5));
+            max_ind_res = std::max(max_ind_res, r_ctx * prefix_conf);
+
+            bool found = false;
+            for (int i = 0; i < n_ind; ++i) {
+                if (ind_toks[i] == x_succ) { ind_weights[i] += w_ind; ind_sum_w += w_ind; found = true; break; }
+            }
+            if (!found && n_ind < 32) { ind_toks[n_ind] = x_succ; ind_weights[n_ind] = w_ind; ind_sum_w += w_ind; n_ind++; }
+        }
+
+        int best_next_c = 0;
+        double best_c_prob = -1.0;
+        double inv_cu_sum = 1.0 / class_row_sum[cu];
+        for (int c = 0; c < K_top; ++c) {
+            double pc = class_trans[cu * K_top + c] * inv_cu_sum;
+            if (pc > best_c_prob) { best_c_prob = pc; best_next_c = c; }
+        }
+
+        double out_tot = word_total_out[u];
+        double base_conf = out_tot / (out_tot + 3.0);
+        double ind_cap = 0.0;
+        if (best_prefix_len == 1) ind_cap = 0.06;
+        else if (best_prefix_len >= 2) {
+            double k_sh = static_cast<double>(best_prefix_len - 1);
+            ind_cap = 0.94 * (k_sh * k_sh) / (k_sh * k_sh + 8.0);
+        }
+        double ind_lock_discount = (best_prefix_len >= 3) ? (1.0 - 0.15 * max_lock_coh) : (1.0 - 0.65 * max_lock_coh);
+        double eff_ind  = (n_ind > 0) ? (ind_cap * std::min(1.0, max_ind_res) * ind_lock_discount) : 0.0;
+        double eff_ep   = (n_ep > 0)  ? (0.095 * (1.0 - eff_ind)) : 0.0;
+        double eff_lex  = ((0.76 + 0.18 * max_lock_coh) * base_conf) * (1.0 - eff_ep - eff_ind);
+        double eff_quot = (1.0 - eff_lex - eff_ep - eff_ind) * 0.65;
+        double uni_floor = (eff_ind > 0.35) ? 0.002 : 0.015;
+        double eff_uni   = std::max(uni_floor, 1.0 - eff_lex - eff_quot - eff_ep - eff_ind);
+        out_uni_scale = eff_uni;
+
+        out_cand_ids.clear();
+        out_cand_probs.clear();
+        double sum_raw_bg = 0.0;
+        std::array<bool, MAX_EXTRA> extra_matched{};
+
+        auto score_candidate = [&](int v, double base_w) {
+            const Quat* vq = &word_spin[static_cast<size_t>(v) * N_spin];
+            double res_sum = 0.0, sb_sum = 0.0, moe_sum = 0.0, skip_sum = 0.0;
+            for (int j = 0; j < N_spin; ++j) {
+                res_sum += std::abs(st.composite_q[j].w * vq[j].w + st.composite_q[j].x * vq[j].x +
+                                    st.composite_q[j].y * vq[j].y + st.composite_q[j].z * vq[j].z);
+                if (t >= 2) {
+                    sb_sum += std::abs(st.pred_sb_q[j].w * vq[j].w + st.pred_sb_q[j].x * vq[j].x +
+                                       st.pred_sb_q[j].y * vq[j].y + st.pred_sb_q[j].z * vq[j].z);
+                    moe_sum += std::abs(st.pred_moe_sb_q[j].w * vq[j].w + st.pred_moe_sb_q[j].x * vq[j].x +
+                                        st.pred_moe_sb_q[j].y * vq[j].y + st.pred_moe_sb_q[j].z * vq[j].z);
+                }
+                if (t >= 12) {
+                    skip_sum += std::abs(st.pred_skip_sb_q[j].w * vq[j].w + st.pred_skip_sb_q[j].x * vq[j].x +
+                                         st.pred_skip_sb_q[j].y * vq[j].y + st.pred_skip_sb_q[j].z * vq[j].z);
+                }
+            }
+            return base_w * std::exp(1.85 * (res_sum * inv_Nspin) +
+                                     ((t >= 2) ? (1.00 * sb_sum * inv_Nspin + 0.95 * moe_sum * inv_Nspin) : 0.0) +
+                                     ((t >= 12) ? (0.85 * skip_sum * inv_Nspin) : 0.0));
+        };
+
+        uint8_t active_exp_bit = static_cast<uint8_t>(1u << e1);
+        uint32_t u_beg = adj_row_ptr[u];
+        uint32_t u_end = adj_row_ptr[u + 1];
+        for (uint32_t idx = u_beg; idx < u_end; ++idx) {
+            int v = adj_tok[idx];
+            double w = adj_weight[idx];
+            // bench_12: State-routed generator affinity boost when active MoE expert matches edge mask
+            if (idx < exp_edge_mask.size() && (exp_edge_mask[idx] & active_exp_bit)) {
+                w *= 1.35;
+            }
+            auto it_on = online_bigrams.find((static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(v));
+            if (it_on != online_bigrams.end()) w += it_on->second;
+            for (int e = 0; e < n_extra; ++e) {
+                if (extra_toks[e] == v) { w *= extra_boosts[e]; extra_matched[e] = true; }
+            }
+            double mod_w = score_candidate(v, w);
+            out_cand_ids.push_back(v);
+            out_cand_probs.push_back(mod_w);
+            sum_raw_bg += mod_w;
+        }
+
+        for (int e = 0; e < n_extra; ++e) {
+            if (!extra_matched[e] && extra_toks[e] >= 0) {
+                double mod_w = score_candidate(extra_toks[e], extra_boosts[e]);
+                out_cand_ids.push_back(extra_toks[e]);
+                out_cand_probs.push_back(mod_w);
+                sum_raw_bg += mod_w;
+            }
+        }
+
+        int n_lex_cands = static_cast<int>(out_cand_ids.size());
+
+        // 12-Candidate 2-Step Counterfactual Spinor Lookahead (bench_19)
+        if (n_lex_cands > 1) {
+            std::array<int, 12> top_idx{};
+            int n_top = std::min(12, n_lex_cands);
+            for (int m = 0; m < n_top; ++m) {
+                int best_k = -1;
+                double best_val = -1.0;
+                for (int k = 0; k < n_lex_cands; ++k) {
+                    bool used = false;
+                    for (int prev = 0; prev < m; ++prev) if (top_idx[prev] == k) { used = true; break; }
+                    if (!used && out_cand_probs[k] > best_val) { best_val = out_cand_probs[k]; best_k = k; }
+                }
+                top_idx[m] = best_k;
+            }
+            const Quat* active_stk = (st.stack_depth > 0) ? &st.stack_spin[st.stack_depth * N_spin] : nullptr;
+            for (int m = 0; m < n_top; ++m) {
+                int k = top_idx[m];
+                if (k < 0) continue;
+                int v_cand = out_cand_ids[k];
+                const Quat* vq = &word_spin[static_cast<size_t>(v_cand) * N_spin];
+                uint32_t vb = adj_row_ptr[v_cand];
+                uint32_t ve = adj_row_ptr[v_cand + 1];
+                int w_next = (vb < ve) ? adj_tok[vb] : -1;
+                const Quat* wq = (w_next >= 0) ? &word_spin[static_cast<size_t>(w_next) * N_spin] : nullptr;
+
+                double coh_slow = 0.0, coh_stk = 0.0, coh_step2 = 0.0;
+                for (int j = 0; j < N_spin; ++j) {
+                    Quat vf = q_slerp_lin(q_mul(vq[j], st.fast_q[j]), vq[j], 0.85);
+                    Quat vs = q_slerp_lin(st.slow_q[j], q_mul(vq[j], st.slow_q[j]), 0.02);
+                    Quat vc = q_slerp_lin(vf, vs, 0.35);
+                    coh_slow += std::abs(vc.w * st.slow_q[j].w + vc.x * st.slow_q[j].x + vc.y * st.slow_q[j].y + vc.z * st.slow_q[j].z);
+                    if (active_stk) coh_stk += std::abs(vc.w * active_stk[j].w + vc.x * active_stk[j].x + vc.y * active_stk[j].y + vc.z * active_stk[j].z);
+                    if (wq) coh_step2 += std::abs(vc.w * wq[j].w + vc.x * wq[j].x + vc.y * wq[j].y + vc.z * wq[j].z);
+                }
+                double look_score = 0.45 * (coh_slow * inv_Nspin) +
+                                    (active_stk ? 0.25 * (coh_stk * inv_Nspin) : 0.0) +
+                                    (wq ? 0.30 * (coh_step2 * inv_Nspin) : 0.0);
+                double old_w = out_cand_probs[k];
+                double new_w = old_w * std::exp(1.15 * look_score);
+                out_cand_probs[k] = new_w;
+                sum_raw_bg += (new_w - old_w);
+            }
+        }
+
+        auto ensure_cand = [&](int tok) {
+            for (int id : out_cand_ids) if (id == tok) return;
+            out_cand_ids.push_back(tok);
+            out_cand_probs.push_back(0.0);
+        };
+        for (int i = 0; i < n_ind; ++i) ensure_cand(ind_toks[i]);
+        for (int i = 0; i < n_ep; ++i) ensure_cand(ep_toks[i]);
+        for (int r = 0; r < K_CLASS_REP; ++r) {
+            int rv = class_rep_tok[best_next_c * K_CLASS_REP + r];
+            if (rv < 0) break;
+            ensure_cand(rv);
+        }
+
+        auto get_ep_prob = [&](int v) -> double {
+            if (ep_sum_w <= 0.0) return 0.0;
+            for (int i = 0; i < n_ep; ++i) if (ep_toks[i] == v) return eff_ep * (ep_weights[i] / ep_sum_w);
+            return 0.0;
+        };
+        auto get_ind_prob = [&](int v) -> double {
+            if (ind_sum_w <= 0.0) return 0.0;
+            for (int i = 0; i < n_ind; ++i) if (ind_toks[i] == v) return eff_ind * (ind_weights[i] / ind_sum_w);
+            return 0.0;
+        };
+
+        for (size_t k = 0; k < out_cand_ids.size(); ++k) {
+            int cv_tok = out_cand_ids[k];
+            double p_lex_k = (static_cast<int>(k) < n_lex_cands && sum_raw_bg > 0.0)
+                                 ? (eff_lex * (out_cand_probs[k] / sum_raw_bg))
+                                 : 0.0;
+            double p_q_k = (word_class[cv_tok] == best_next_c)
+                               ? (eff_quot * std::min(0.25, best_c_prob * p_uni[cv_tok] * K_top))
+                               : 0.0;
+            out_cand_probs[k] = p_lex_k + get_ind_prob(cv_tok) + get_ep_prob(cv_tok) + p_q_k + eff_uni * p_uni[cv_tok];
+        }
+
+        // Advance session rings
+        st.ep_ring[t & (SessionState::EP_WIN - 1)] = u;
+        int ind_slot = t & (SessionState::IND_WIN - 1);
+        st.ind_tok_ring[ind_slot] = u;
+        std::copy(st.composite_q.begin(), st.composite_q.end(), &st.ctx_ring[ind_slot * N_spin]);
+        st.t++;
+    }
+
+};
+
+} // namespace pmad

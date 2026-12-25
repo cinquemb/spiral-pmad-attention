@@ -181,14 +181,45 @@ struct PMADCartridge {
     };
     std::vector<AssociativeEpisode> episode_bank;
 
-    // Retrieves top-matching episodes via bench_9 multi-harmonic coherence
-    // and returns a token -> associative resonance boost map
-    std::unordered_map<int, double> recall_associative_tokens(const std::vector<Quat>& query_q,
-                                                              int H_harm = 4,
-                                                              double beta_recall = 24.0) const {
-        std::unordered_map<int, double> boost_map;
-        if (episode_bank.empty() || static_cast<int>(query_q.size()) < N_spin) return boost_map;
 
+
+    // Computes a permutation-invariant mean-field SU(2)^{N_spin} attractor cue + rare-token set
+    std::vector<Quat> compute_cue_spinor(const int* toks, size_t len, std::vector<int>* out_rare = nullptr) const {
+        std::vector<Quat> acc(N_spin, {0.0, 0.0, 0.0, 0.0});
+        // Find median/threshold frequency in this cartridge so we keep only rare content tokens
+        int used = 0;
+        for (size_t i = 0; i < len; ++i) {
+            int u = std::max(0, std::min(V - 1, toks[i]));
+            // Skip top-64 most frequent tokens in this cartridge ('User', ':', 'What', 'is', '?', '\n', 'Assistant', 'the', etc.)
+            if (word_total_out[u] > 25.0) continue;
+            if (out_rare) out_rare->push_back(u);
+            const Quat* uq = &word_spin[static_cast<size_t>(u) * N_spin];
+            for (int j = 0; j < N_spin; ++j) {
+                double dot = acc[j].w * uq[j].w + acc[j].x * uq[j].x + acc[j].y * uq[j].y + acc[j].z * uq[j].z;
+                double sgn = (dot < 0.0) ? -1.0 : 1.0;
+                acc[j].w += sgn * uq[j].w;
+                acc[j].x += sgn * uq[j].x;
+                acc[j].y += sgn * uq[j].y;
+                acc[j].z += sgn * uq[j].z;
+            }
+            used++;
+        }
+        std::vector<Quat> q_cue(N_spin, {1.0, 0.0, 0.0, 0.0});
+        if (used > 0) {
+            for (int j = 0; j < N_spin; ++j) q_cue[j] = q_norm(acc[j]);
+        }
+        return q_cue;
+    }
+    
+    // Retrieves top-matching episodes via bench_9 multi-harmonic coherence + rare-token resonance
+    std::unordered_map<int, double> recall_associative_tokens(const std::vector<int>& query_toks,
+                                                              int H_harm = 4,
+                                                              double beta_recall = 28.0) const {
+        std::unordered_map<int, double> boost_map;
+        if (episode_bank.empty() || query_toks.empty()) return boost_map;
+
+        std::vector<int> q_rare;
+        std::vector<Quat> query_q = compute_cue_spinor(query_toks.data(), query_toks.size(), &q_rare);
         const double inv_N = 1.0 / static_cast<double>(N_spin);
         std::vector<double> harm_w(H_harm);
         double w_sum = 0.0;
@@ -206,8 +237,6 @@ struct PMADCartridge {
             const auto& attr = episode_bank[p].attr_spin;
             if (static_cast<int>(attr.size()) < N_spin) continue;
             std::vector<double> zr(H_harm, 0.0), zi(H_harm, 0.0);
-
-            // bench_9 zero-trig complex phasor recurrence across harmonics h = 1..H_harm
             for (int j = 0; j < N_spin; ++j) {
                 Quat dq = q_mul(query_q[j], q_conj(attr[j]));
                 double c1 = dq.w;
@@ -221,15 +250,22 @@ struct PMADCartridge {
                     zr[h] += ch; zi[h] += sh;
                 }
             }
-
             double sp = 0.0;
             for (int h = 0; h < H_harm; ++h) {
                 double re = zr[h] * inv_N;
                 double im = zi[h] * inv_N;
                 sp += harm_w[h] * (re * re + im * im);
             }
-            scores[p] = sp;
-            max_s = std::max(max_s, sp);
+            // Add exact rare-token overlap resonance across episode tokens
+            int hits = 0;
+            for (int qt : q_rare) {
+                for (int et : episode_bank[p].tokens) {
+                    if (qt == et) { hits++; break; }
+                }
+            }
+            double lex_res = q_rare.empty() ? 0.0 : (static_cast<double>(hits) / static_cast<double>(q_rare.size()));
+            scores[p] = 0.5 * sp + 0.5 * lex_res;
+            max_s = std::max(max_s, scores[p]);
         }
 
         std::vector<double> pi(P, 0.0);
@@ -240,17 +276,15 @@ struct PMADCartridge {
         }
         for (size_t p = 0; p < P; ++p) {
             pi[p] /= std::max(1e-12, pi_sum);
-            if (pi[p] < 0.05) continue;
+            if (pi[p] < 0.08) continue;
             const auto& toks = episode_bank[p].tokens;
             for (size_t idx = 0; idx < toks.size(); ++idx) {
-                double pos_w = 1.0 / (1.0 + 0.015 * static_cast<double>(idx));
+                double pos_w = 1.0 / (1.0 + 0.01 * static_cast<double>(idx));
                 boost_map[toks[idx]] += pi[p] * pos_w;
             }
         }
         return boost_map;
     }
-
-
 
 
     void init_fresh(int vocab_size, int n_osc = 128) {
@@ -751,18 +785,20 @@ struct PMADCartridge {
         
         
         // Store question-phase slow_q attractor & token sequence in bench_9 associative bank
-        if (tokens.size() >= 4 && tokens.size() <= 512) {
+        if (tokens.size() >= 8 && tokens.size() <= 512) {
+            size_t q_len = std::min<size_t>(14, tokens.size() / 3);
             AssociativeEpisode ep;
-            ep.attr_spin = query_snapshot_q.empty() ? slow_q : query_snapshot_q;
-            ep.tokens.reserve(tokens.size());
-            for (int raw_tok : tokens) {
-                ep.tokens.push_back(std::max(0, std::min(V - 1, raw_tok)));
+            ep.attr_spin = compute_cue_spinor(tokens.data(), q_len);
+            ep.tokens.reserve(tokens.size() - q_len);
+            for (size_t i = q_len; i < tokens.size(); ++i) {
+                ep.tokens.push_back(std::max(0, std::min(V - 1, tokens[i])));
             }
             episode_bank.push_back(std::move(ep));
             if (episode_bank.size() > 2048) {
                 episode_bank.erase(episode_bank.begin());
             }
         }
+
 
         flush_online_to_csr(128);
         rebuild_quotient_classes();

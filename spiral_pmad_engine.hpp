@@ -183,43 +183,32 @@ struct PMADCartridge {
 
 
 
-    // Computes a permutation-invariant mean-field SU(2)^{N_spin} attractor cue + rare-token set
-    std::vector<Quat> compute_cue_spinor(const int* toks, size_t len, std::vector<int>* out_rare = nullptr) const {
-        std::vector<Quat> acc(N_spin, {0.0, 0.0, 0.0, 0.0});
-        // Find median/threshold frequency in this cartridge so we keep only rare content tokens
-        int used = 0;
+    // Computes a non-commuting SU(2)^{N_spin} sequence spinor + ordered content subword chain
+    std::vector<Quat> compute_cue_spinor(const int* toks, size_t len, std::vector<int>* out_chain = nullptr) const {
+        std::vector<Quat> q_cue(N_spin, {1.0, 0.0, 0.0, 0.0});
         for (size_t i = 0; i < len; ++i) {
             int u = std::max(0, std::min(V - 1, toks[i]));
-            // Skip top-64 most frequent tokens in this cartridge ('User', ':', 'What', 'is', '?', '\n', 'Assistant', 'the', etc.)
-            if (word_total_out[u] > 25.0) continue;
-            if (out_rare) out_rare->push_back(u);
+            if (p_uni[u] > 0.012) continue; // Keep subwords of identifiers ('Is', 'Pmad', 'Flow'); skip 'User', ':', '?', '\n'
+            if (out_chain) out_chain->push_back(u);
             const Quat* uq = &word_spin[static_cast<size_t>(u) * N_spin];
             for (int j = 0; j < N_spin; ++j) {
-                double dot = acc[j].w * uq[j].w + acc[j].x * uq[j].x + acc[j].y * uq[j].y + acc[j].z * uq[j].z;
-                double sgn = (dot < 0.0) ? -1.0 : 1.0;
-                acc[j].w += sgn * uq[j].w;
-                acc[j].x += sgn * uq[j].x;
-                acc[j].y += sgn * uq[j].y;
-                acc[j].z += sgn * uq[j].z;
+                // Non-commuting left-multiplication preserves exact subword order: q(Is) * q(Pmad) * q(Flow)
+                q_cue[j] = q_slerp_lin(q_mul(uq[j], q_cue[j]), uq[j], 0.50);
             }
-            used++;
-        }
-        std::vector<Quat> q_cue(N_spin, {1.0, 0.0, 0.0, 0.0});
-        if (used > 0) {
-            for (int j = 0; j < N_spin; ++j) q_cue[j] = q_norm(acc[j]);
         }
         return q_cue;
     }
-    
-    // Retrieves top-matching episodes via bench_9 multi-harmonic coherence + rare-token resonance
+
+    // Dual-attractor retrieval: compares BOTH non-commuting SU(2) spinor resonance (bench_9)
+    // AND exact contiguous subword-chain overlap against stored episodes
     std::unordered_map<int, double> recall_associative_tokens(const std::vector<int>& query_toks,
                                                               int H_harm = 4,
-                                                              double beta_recall = 28.0) const {
+                                                              double beta_recall = 32.0) const {
         std::unordered_map<int, double> boost_map;
         if (episode_bank.empty() || query_toks.empty()) return boost_map;
 
-        std::vector<int> q_rare;
-        std::vector<Quat> query_q = compute_cue_spinor(query_toks.data(), query_toks.size(), &q_rare);
+        std::vector<int> q_chain;
+        std::vector<Quat> query_q = compute_cue_spinor(query_toks.data(), query_toks.size(), &q_chain);
         const double inv_N = 1.0 / static_cast<double>(N_spin);
         std::vector<double> harm_w(H_harm);
         double w_sum = 0.0;
@@ -236,6 +225,8 @@ struct PMADCartridge {
         for (size_t p = 0; p < P; ++p) {
             const auto& attr = episode_bank[p].attr_spin;
             if (static_cast<int>(attr.size()) < N_spin) continue;
+
+            // 1) Non-commuting SU(2) multi-harmonic spinor attractor score (bench_9)
             std::vector<double> zr(H_harm, 0.0), zi(H_harm, 0.0);
             for (int j = 0; j < N_spin; ++j) {
                 Quat dq = q_mul(query_q[j], q_conj(attr[j]));
@@ -250,21 +241,31 @@ struct PMADCartridge {
                     zr[h] += ch; zi[h] += sh;
                 }
             }
-            double sp = 0.0;
+            double spin_score = 0.0;
             for (int h = 0; h < H_harm; ++h) {
                 double re = zr[h] * inv_N;
                 double im = zi[h] * inv_N;
-                sp += harm_w[h] * (re * re + im * im);
+                spin_score += harm_w[h] * (re * re + im * im);
             }
-            // Add exact rare-token overlap resonance across episode tokens
-            int hits = 0;
-            for (int qt : q_rare) {
-                for (int et : episode_bank[p].tokens) {
-                    if (qt == et) { hits++; break; }
+
+            // 2) Exact contiguous subword chain match inside episode header (first 20 answer tokens)
+            const auto& ep_toks = episode_bank[p].tokens;
+            size_t header_lim = std::min<size_t>(20, ep_toks.size());
+            int best_run = 0;
+            for (size_t qi = 0; qi < q_chain.size(); ++qi) {
+                for (size_t ei = 0; ei < header_lim; ++ei) {
+                    int run = 0;
+                    while (qi + run < q_chain.size() && ei + run < header_lim &&
+                           q_chain[qi + run] == ep_toks[ei + run]) {
+                        run++;
+                    }
+                    if (run > best_run) best_run = run;
                 }
             }
-            double lex_res = q_rare.empty() ? 0.0 : (static_cast<double>(hits) / static_cast<double>(q_rare.size()));
-            scores[p] = 0.5 * sp + 0.5 * lex_res;
+            double chain_score = q_chain.empty() ? 0.0 : (static_cast<double>(best_run) / static_cast<double>(q_chain.size()));
+
+            // Combine both attractors: exact subword-chain lock + SU(2) spinor resonance
+            scores[p] = 0.30 * spin_score + 0.70 * chain_score;
             max_s = std::max(max_s, scores[p]);
         }
 
@@ -276,7 +277,7 @@ struct PMADCartridge {
         }
         for (size_t p = 0; p < P; ++p) {
             pi[p] /= std::max(1e-12, pi_sum);
-            if (pi[p] < 0.08) continue;
+            if (pi[p] < 0.10) continue;
             const auto& toks = episode_bank[p].tokens;
             for (size_t idx = 0; idx < toks.size(); ++idx) {
                 double pos_w = 1.0 / (1.0 + 0.01 * static_cast<double>(idx));
@@ -285,6 +286,7 @@ struct PMADCartridge {
         }
         return boost_map;
     }
+
 
 
     void init_fresh(int vocab_size, int n_osc = 128) {
@@ -784,13 +786,17 @@ struct PMADCartridge {
         }
         
         
-        // Store question-phase slow_q attractor & token sequence in bench_9 associative bank
         if (tokens.size() >= 8 && tokens.size() <= 512) {
-            size_t q_len = std::min<size_t>(14, tokens.size() / 3);
+            // Find the second ':' (the end of "User: ...\nAssistant:") so ep.tokens holds ONLY the answer
+            int colon_tok = tokens[1]; // tokens[0]="User", tokens[1]=":"
+            size_t ans_start = std::min<size_t>(12, tokens.size() / 3);
+            for (size_t i = 2; i + 1 < tokens.size(); ++i) {
+                if (tokens[i] == colon_tok) { ans_start = i + 1; break; }
+            }
             AssociativeEpisode ep;
-            ep.attr_spin = compute_cue_spinor(tokens.data(), q_len);
-            ep.tokens.reserve(tokens.size() - q_len);
-            for (size_t i = q_len; i < tokens.size(); ++i) {
+            ep.attr_spin = compute_cue_spinor(tokens.data(), ans_start);
+            ep.tokens.reserve(tokens.size() - ans_start);
+            for (size_t i = ans_start; i < tokens.size(); ++i) {
                 ep.tokens.push_back(std::max(0, std::min(V - 1, tokens[i])));
             }
             episode_bank.push_back(std::move(ep));

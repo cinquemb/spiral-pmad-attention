@@ -14,6 +14,8 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <memory>
+#include <numeric>
 
 namespace pmad {
 
@@ -1274,7 +1276,168 @@ struct PMADCartridge {
         std::copy(st.composite_q.begin(), st.composite_q.end(), &st.ctx_ring[ind_slot * N_spin]);
         st.t++;
     }
-
 };
+
+// Exact C++ realization of PMADLean/Functor.lean:
+// 1. weightedSpinorBarycenter (Theorem 2 & 3): computes mu_j in SU(2)^{N_spin} minimizing colimitPushoutEnergy
+// 2. SubspaceHyperAngle & CLVComplianceFloor (Theorem 4): computes eps_clv = alpha * cot(theta_clv) > 0
+// 3. exact_functor_commutes_on_spinors (Theorem 1): evaluates full N_spin-channel rotor closure
+//    across all active cartridges (personal, kimina, reasoning) on vague/multi-domain queries.
+inline void apply_functorial_colimit_reweight(
+    const std::unordered_map<std::string, std::unique_ptr<PMADCartridge>>& cartridges,
+    const std::unordered_map<std::string, double>& cart_weight,
+    const std::unordered_map<std::string, SessionState>& sessions,
+    int last_tok,
+    std::unordered_map<int, double>& pooled_scores,
+    double alpha_clv = 0.25) {
+
+    if (cartridges.empty() || pooled_scores.empty()) return;
+
+    int N_sp = 0;
+    for (const auto& kv : cartridges) {
+        if (cart_weight.at(kv.first) >= 1e-4) {
+            N_sp = kv.second->N_spin;
+            break;
+        }
+    }
+    if (N_sp <= 0) return;
+    const double inv_N = 1.0 / static_cast<double>(N_sp);
+
+    // 1. Compute weightedSpinorBarycenter mu_j & CLV subspace hyper-angle cosine r_clv
+    std::vector<Quat> mu_q(N_sp, {0.0, 0.0, 0.0, 0.0});
+    double clv_cos_acc = 0.0;
+    double active_w_sum = 0.0;
+
+    for (const auto& kv : cartridges) {
+        double wc = cart_weight.at(kv.first);
+        if (wc < 1e-4) continue;
+        const auto& st = sessions.at(kv.first);
+        if (static_cast<int>(st.composite_q.size()) < N_sp) continue;
+
+        active_w_sum += wc;
+        for (int j = 0; j < N_sp; ++j) {
+            const Quat& qj = st.composite_q[j];
+            double dot = mu_q[j].w * qj.w + mu_q[j].x * qj.x + mu_q[j].y * qj.y + mu_q[j].z * qj.z;
+            double sgn = (dot < 0.0) ? -1.0 : 1.0;
+            mu_q[j].w += wc * sgn * qj.w;
+            mu_q[j].x += wc * sgn * qj.x;
+            mu_q[j].y += wc * sgn * qj.y;
+            mu_q[j].z += wc * sgn * qj.z;
+
+            clv_cos_acc += wc * std::abs(st.fast_q[j].w * st.slow_q[j].w +
+                                         st.fast_q[j].x * st.slow_q[j].x +
+                                         st.fast_q[j].y * st.slow_q[j].y +
+                                         st.fast_q[j].z * st.slow_q[j].z);
+        }
+    }
+    if (active_w_sum <= 1e-12) return;
+    for (int j = 0; j < N_sp; ++j) {
+        mu_q[j] = q_norm(mu_q[j]);
+    }
+
+    // SubspaceHyperAngle theta_clv & CLVComplianceFloor eps_clv = alpha * cot(theta_clv)
+    double r_clv = std::max(1e-4, std::min(1.0 - 1e-4, (clv_cos_acc / active_w_sum) * inv_N));
+    double eps_clv = alpha_clv * (r_clv / std::sqrt(std::max(1e-8, 1.0 - r_clv * r_clv)));
+
+    // 2. Score each candidate token across all N_spin channels for:
+    //    (a) CLV-regularized colimit barycenter alignment: (1 + eps_clv) * <q(v), mu>
+    //    (b) Full N_spin-channel functorial rotor closure across active cartridges
+    std::vector<Quat> ref_rot(N_sp, {1.0, 0.0, 0.0, 0.0});
+    for (auto& pr : pooled_scores) {
+        int v_cand = pr.first;
+        double bary_ov = 0.0;
+        double rotor_closure = 0.0;
+        bool has_ref = false;
+
+        for (const auto& kv : cartridges) {
+            double wc = cart_weight.at(kv.first);
+            if (wc < 1e-4) continue;
+            const auto& cart = *kv.second;
+            if (cart.N_spin != N_sp) continue;
+
+            int vc = std::max(0, std::min(cart.V - 1, v_cand));
+            int uc = std::max(0, std::min(cart.V - 1, last_tok));
+            const Quat* vq = &cart.word_spin[static_cast<size_t>(vc) * N_sp];
+            const Quat* uq = &cart.word_spin[static_cast<size_t>(uc) * N_sp];
+
+            double cart_bary = 0.0;
+            double cart_rot_ov = 0.0;
+            for (int j = 0; j < N_sp; ++j) {
+                cart_bary += std::abs(vq[j].w * mu_q[j].w + vq[j].x * mu_q[j].x +
+                                      vq[j].y * mu_q[j].y + vq[j].z * mu_q[j].z);
+                Quat rot = q_mul(vq[j], q_conj(uq[j]));
+                if (!has_ref) {
+                    ref_rot[j] = rot;
+                    cart_rot_ov += 1.0;
+                } else {
+                    cart_rot_ov += std::abs(rot.w * ref_rot[j].w + rot.x * ref_rot[j].x +
+                                            rot.y * ref_rot[j].y + rot.z * ref_rot[j].z);
+                }
+            }
+            has_ref = true;
+            bary_ov += wc * (cart_bary * inv_N);
+            rotor_closure += wc * (cart_rot_ov * inv_N);
+        }
+
+        double colimit_gain = (1.0 + eps_clv) * (bary_ov / active_w_sum) +
+                              0.45 * (rotor_closure / active_w_sum);
+        pr.second *= std::exp(colimit_gain);
+    }
+}
+
+    // Functorial Projection F : C_source -> C_target (PMADLean/Functor.lean):
+    // Maps a realized token sequence onto the top-K nearest episodes in `target`
+    // via multi-harmonic SU(2)^{N_spin} spinor resonance (zero hardcoded rules).
+    inline std::vector<std::pair<double, uint32_t>> functor_project_episodes(
+        const PMADCartridge& target,
+        const std::vector<int>& reply_tokens,
+        size_t top_k = 3) {
+
+        std::vector<std::pair<double, uint32_t>> scored;
+        if (target.episode_bank.empty() || reply_tokens.empty()) return scored;
+
+        const int N_sp = target.N_spin;
+        const double inv_N = 1.0 / static_cast<double>(N_sp);
+        std::vector<int> q_chain;
+        std::vector<Quat> reply_q = target.compute_cue_spinor(
+            reply_tokens.data(), reply_tokens.size(), &q_chain);
+
+        const double harm_w[4] = {0.48, 0.24, 0.16, 0.12};
+        const size_t P = target.episode_bank.size();
+        scored.reserve(P);
+        for (uint32_t p = 0; p < static_cast<uint32_t>(P); ++p) {
+            const auto& attr = target.episode_bank[p].attr_spin;
+            if (static_cast<int>(attr.size()) < N_sp) continue;
+
+            double zr[4] = {0.0, 0.0, 0.0, 0.0};
+            double zi[4] = {0.0, 0.0, 0.0, 0.0};
+            for (int j = 0; j < N_sp; ++j) {
+                Quat dq = q_mul(reply_q[j], q_conj(attr[j]));
+                double c1 = dq.w;
+                double s1 = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
+                double ch = c1, sh = s1;
+                zr[0] += ch; zi[0] += sh;
+                for (int h = 1; h < 4; ++h) {
+                    double nc = ch * c1 - sh * s1;
+                    double ns = sh * c1 + ch * s1;
+                    ch = nc; sh = ns;
+                    zr[h] += ch; zi[h] += sh;
+                }
+            }
+            double sp = 0.0;
+            for (int h = 0; h < 4; ++h) {
+                double re = zr[h] * inv_N;
+                double im = zi[h] * inv_N;
+                sp += harm_w[h] * (re * re + im * im);
+            }
+            scored.push_back({sp, p});
+        }
+        size_t keep = std::min(top_k, scored.size());
+        std::partial_sort(scored.begin(), scored.begin() + keep, scored.end(),
+                          [](const auto& a, const auto& b) { return a.first > b.first; });
+        scored.resize(keep);
+        return scored;
+    }
+
 
 } // namespace pmad

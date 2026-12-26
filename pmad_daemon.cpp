@@ -439,6 +439,32 @@ int main(int argc, char** argv) {
                     rolling_ctx.insert(rolling_ctx.end(), beams[b].tokens.begin(), beams[b].tokens.end());
                     apply_dynamic_attractor_guidance(step, prompt, beams[b].tokens, pooled_scores);
                     if (pooled_scores.empty()) continue;
+                    
+                    
+                    // LEAN_MASK: When running BEAMS for formal Lean 4 synthesis, mask out tokens
+                    // that have zero support in formal Lean cartridges (personal / kimina)
+                    if (cmd == "BEAMS") {
+                        for (auto it_ps = pooled_scores.begin(); it_ps != pooled_scores.end(); ) {
+                            int tid = it_ps->first;
+                            bool in_lean_vocab = false;
+                            for (const auto& kv : cartridges) {
+                                if (kv.first == "personal" || kv.first == "kimina") {
+                                    const auto& lc = *kv.second;
+                                    if (tid >= 0 && tid < lc.V && lc.word_total_out[tid] > 0.0) {
+                                        in_lean_vocab = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!in_lean_vocab) it_ps = pooled_scores.erase(it_ps);
+                            else ++it_ps;
+                        }
+                    }
+
+                    
+                    pmad::apply_functorial_colimit_reweight(
+                        cartridges, cart_weight, beams[b].sessions, beams[b].last_tok, pooled_scores, 0.25);
+
 
                     // Penalize only the 3-token prompt boundary (`?`, `\n`, `Assistant:`)
                     for (int pr_idx = tail_beg; pr_idx < static_cast<int>(prompt.size()); ++pr_idx) {
@@ -549,15 +575,47 @@ int main(int argc, char** argv) {
                 std::cout << "]}\n" << std::flush;
             } else {
                 const std::vector<int>& generated = beams.empty() ? std::vector<int>{} : beams[0].tokens;
-                std::cout << "{\"status\":\"ok\",\"cmd\":\"PREDICT\",\"generated\":[";
-                for (size_t i = 0; i < generated.size(); ++i) {
-                    if (i > 0) std::cout << ",";
-                    std::cout << generated[i];
-                }
-                std::cout << "]}\n" << std::flush;
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"PREDICT\",\"weights\":{";
+            bool first_w = true;
+            for (const auto& kv : cart_weight) {
+                if (!first_w) std::cout << ",";
+                first_w = false;
+                std::cout << "\"" << kv.first << "\":" << std::fixed << std::setprecision(3) << kv.second;
+            }
+            std::cout << "},\"generated\":[";
+            for (size_t i = 0; i < generated.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                std::cout << generated[i];
+            }
+            std::cout << "]}\n" << std::flush;
+
             }
 
-        }
+        } else if (cmd == "FUNCTOR_MAP") {
+            std::string target_name;
+            iss >> target_name;
+            auto it = cartridges.find(target_name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::vector<int> r_toks;
+            int id = 0;
+            while (iss >> id) r_toks.push_back(id);
+            auto matches = pmad::functor_project_episodes(*it->second, r_toks, 3);
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"FUNCTOR_MAP\",\"matches\":[";
+            for (size_t i = 0; i < matches.size(); ++i) {
+                if (i > 0) std::cout << ",";
+                const auto& ep_t = it->second->episode_bank[matches[i].second].tokens;
+                std::cout << "{\"score\":" << std::fixed << std::setprecision(4) << matches[i].first << ",\"tokens\":[";
+                for (size_t k = 0; k < ep_t.size(); ++k) {
+                    if (k > 0) std::cout << ",";
+                    std::cout << ep_t[k];
+                }
+                std::cout << "]}";
+            }
+            std::cout << "]}\n" << std::flush;
+      }
 
  else {
             std::cout << "{\"status\":\"error\",\"msg\":\"unknown command: " << cmd << "\"}\n" << std::flush;

@@ -115,7 +115,9 @@ def main():
         with open(args.base_pmad, "rb") as fin:
             magic, v_file, n_osc_file = struct.unpack("<III", fin.read(12))
             assert magic == MAGIC_PMAD and v_file == V, f"Mismatch: magic={hex(magic)}, V={v_file}"
-            old_word_spin = read_vec(fin, np.float64).reshape(V, n_spin, 4)
+            n_quats = struct.unpack("<Q", fin.read(8))[0]
+            assert n_quats == V * n_spin, f"Expected {V * n_spin} quats, got {n_quats}"
+            old_word_spin = np.frombuffer(fin.read(n_quats * 32), dtype=np.float64).reshape(V, n_spin, 4).copy()
             tail_bytes = fin.read()
 
         dots = np.sum(old_word_spin * sem_quats, axis=2, keepdims=True)
@@ -125,8 +127,10 @@ def main():
 
         with open(args.out, "wb") as fout:
             fout.write(struct.pack("<III", MAGIC_PMAD, V, n_osc_file))
-            write_vec(fout, blended.reshape(-1))
+            fout.write(struct.pack("<Q", V * n_spin))
+            fout.write(blended.astype(np.float64).tobytes())
             fout.write(tail_bytes)
+
         print(f"Saved upgraded semantic cartridge -> {args.out} in {time.time() - t0:.2f}s")
         return
 

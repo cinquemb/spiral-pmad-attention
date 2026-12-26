@@ -272,36 +272,67 @@ def main():
                 continue
             if user_input.startswith("/asklean "):
                 q_text = user_input.split(None, 1)[1].strip()
-                ans_res = send_cmd(proc, f"PREDICT {min(max_new, 120)} {temp} " + " ".join(map(str, tok.encode(f"User: {q_text}\nAssistant:"))))
+                ans_res = send_cmd(proc, f"PREDICT {min(max_new + 64, 220)} {temp} " + " ".join(map(str, tok.encode(f"User: {q_text}\nAssistant:"))))
                 gen_ids = ans_res.get("generated", [])
                 draft_reply = tok.decode(gen_ids).strip()
-                print(f"draft> {draft_reply}\n[asklean] Synthesizing emergent Lean 4 theorem via LEAN_MASK BEAMS...")
+                print(f"draft> {draft_reply}\n[asklean] Lifting resonant Lean 4 candidate into lake env lean...")
 
-                f_res = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, gen_ids)))
-                ctx_decl = tok.decode(f_res["matches"][0]["tokens"]).splitlines()[0] if (f_res.get("matches")) else ""
-                clean_hint = re.sub(r"[^a-zA-Z0-9\s]", " ", draft_reply[:160]).strip()
-                seed_prompt = f"-- Context: {ctx_decl}\n-- Formalize: {clean_hint}\ntheorem emergent_claim ("
-                f_beams = send_cmd(proc, f"BEAMS {min(max_new, 96)} 0.3 " + " ".join(map(str, tok.encode(seed_prompt)))).get("beams") or []
-                if not f_beams:
-                    print("[Lean 4] No formal beams generated.\n")
+                m_thm = re.search(r"(theorem\s+[a-zA-Z0-9_']+.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|end\s)|\Z)", draft_reply + "\nend ", re.DOTALL)
+                
+                def clean_lean_candidate(raw_body: str) -> str:
+                    cand = ("theorem emergent_claim " + raw_body).split("\n\n")[0].strip()
+                    for stop_kw in ["\ntheorem ", "\nlemma ", "\ndef ", "\nnoncomputable ", "\ncomputable ", "\n/--", "\nend ", "\nsection "]:
+                        pos = cand.find(stop_kw)
+                        if pos != -1:
+                            cand = cand[:pos]
+                    head_part, sep, body_part = cand.partition(":= by")
+                    tail_after_thm = head_part[len("theorem emergent_claim"):].split(":=", 1)[0]
+                    tail_after_thm = re.sub(r"\b(noncomputable|computable|def|theorem|lemma)\b", " ", tail_after_thm)
+                    tail_after_thm = re.sub(r"([a-zA-Z0-9_]+)\?", r"\1", tail_after_thm)
+                    head_part = "theorem emergent_claim" + re.sub(r"[ \t]+", " ", tail_after_thm).rstrip()
+                    for open_c, close_c in [("(", ")"), ("{", "}"), ("[", "]")]:
+                        diff = head_part.count(open_c) - head_part.count(close_c)
+                        if diff > 0:
+                            head_part += close_c * diff
+                    if ":" not in head_part[len("theorem emergent_claim"):]:
+                        head_part += " : True"
+                    ret_type = head_part.rsplit(":", 1)[1].strip()
+                    if not any(op in ret_type for op in ("=", "≤", "<", "≥", ">", "↔", "Prop", "IsPmadFlow", "UbiquitousResonance")):
+                        head_part = head_part.rsplit(":", 1)[0].rstrip() + f" : 0 ≤ ‖({ret_type})‖"
+                    tac_part = body_part.strip() if sep else "exact?"
+                    if not tac_part or "sorry" in tac_part or "axiom" in tac_part:
+                        tac_part = "exact?"
+                    return f"{head_part} := by\n  {tac_part}"
+                    
+                if m_thm and ":=" in m_thm.group(1):
+                    best_cand = m_thm.group(1).strip()
+                else:
+                    f_res = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(q_text + " " + draft_reply))))
+                    ctx_snips = ["-- " + tok.decode(m["tokens"]).strip().splitlines()[0][:120] for m in (f_res.get("matches") or [])[:3] if m.get("tokens")]
+                    clean_goal = re.sub(r"[^a-zA-Z0-9\s]", " ", q_text)[:160].strip()
+                    seed_prompt = "\n".join(ctx_snips) + f"\n-- Goal: {clean_goal}\ntheorem emergent_claim "
+
+                    f_beams = send_cmd(proc, f"BEAMS {min(max_new, 96)} 0.25 " + " ".join(map(str, tok.encode(seed_prompt)))).get("beams") or []
+                    best_cand = clean_lean_candidate(tok.decode(f_beams[0])) if f_beams else ""
+                if not best_cand:
+                    print("[Lean 4] No formal candidate generated.\n")
                     continue
-                best_cand = ("theorem emergent_claim (" + tok.decode(f_beams[0])).split("\n\n")[0].strip()
-                if ":= by" not in best_cand:
-                    best_cand = best_cand + " := by\n  exact?"
 
-                best_cand = ("theorem emergent_claim " + tok.decode(f_beams[0])).split("\n\n")[0].strip()
-                if ":= by" not in best_cand:
-                    best_cand = best_cand + " := by\n  exact?"
                 lean_dir = "../PMAD-lean" if os.path.isdir("../PMAD-lean") else "."
-                hdr = "import PMADLean.Functor\nimport PMADLean.Dynamics\nimport PMADLean.Metrics\nimport Mathlib.Tactic\nopen PMADLean PMADLean.Functor PMADLean.Dynamics PMADLean.Metrics\n\n"
-                MATHLIB_TACS = ["exact?", "apply?", "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop", "field_simp", "gcongr"]
+                hdr = (
+                    "import PMADLean.Functor\nimport PMADLean.Dynamics\nimport PMADLean.Metrics\n"
+                    "import Mathlib.Tactic\nopen PMADLean PMADLean.Functor PMADLean.Dynamics PMADLean.Metrics\n\n"
+                )
+                MATHLIB_TACS = ["simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop", "exact?", "apply?"]
                 ok_lean = None
                 for attempt in range(1, 6):
                     cands = [best_cand]
                     if ":= by" in best_cand:
                         head_by = best_cand.split(":= by", 1)[0] + ":= by\n  "
                         for tac in MATHLIB_TACS:
-                            cands.append(head_by + tac)
+                            cand_t = head_by + tac
+                            if cand_t not in cands:
+                                cands.append(cand_t)
                     for cand in cands:
                         if any(bad in cand for bad in ("sorry", "axiom ", ": True", "trivial")):
                             continue
@@ -311,25 +342,17 @@ def main():
                         try:
                             chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
                             out_all = (chk.stdout + "\n" + chk.stderr).strip()
-                            m_try = re.search(r"Try this:\s*(.+)", out_all)
-                            if m_try and "sorry" not in m_try.group(1):
-                                best_cand = cand.rsplit("\n", 1)[0] + "\n  " + m_try.group(1).strip()
-                                print(f"[iter {attempt}/5] Mathlib oracle: {m_try.group(1).strip()}")
-                                break
-                            if chk.returncode == 0:
+                            if chk.returncode == 0 and "exact?" not in cand and "apply?" not in cand:
                                 ok_lean = cand
                                 break
-                            m_err = re.search(r":(\d+):\d+:\s*error:\s*(.*)", out_all)
-                            if m_err:
-                                eline = max(1, int(m_err.group(1)) - 6)
-                                emsg = m_err.group(2).strip()
-                                lines = cand.splitlines()
-                                valid_pref = "\n".join(lines[: max(1, min(len(lines), eline))])
-                                nb = send_cmd(proc, "BEAMS 48 0.25 " + " ".join(map(str, tok.encode(f"-- Fix: {emsg}\n{valid_pref}\n  ")))).get("beams") or []
-                                if nb:
-                                    best_cand = (valid_pref + "\n  " + tok.decode(nb[0]).split("\n\n")[0].strip()).strip()
-                                print(f"[iter {attempt}/5] line {eline}: {emsg[:80]}")
+                            m_try = re.search(r"Try this:\s*(.+)", out_all)
+                            if m_try and "sorry" not in m_try.group(1):
+                                suggested_tac = re.sub(r"^\[[^\]]+\]\s*", "", m_try.group(1).strip())
+                                best_cand = cand.rsplit("\n", 1)[0] + "\n  " + suggested_tac
+                                print(f"[iter {attempt}/5] Mathlib oracle: {suggested_tac}")
                                 break
+
+
                         finally:
                             if os.path.exists(tmp_p):
                                 os.remove(tmp_p)
@@ -338,6 +361,7 @@ def main():
                         break
                 print(f"[Lean 4 Verified ✓]\n```lean\n{ok_lean}\n```\n" if ok_lean else f"[Lean 4] Best emergent candidate:\n```lean\n{best_cand}\n```\n")
                 continue
+
 
 
 

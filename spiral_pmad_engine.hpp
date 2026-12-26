@@ -75,6 +75,7 @@ struct SessionState {
     int stack_depth = 0;
     double phi_depth = 0.0;   // bench_14 continuous phase-winding stack coordinate
     double prev_align = 1.0;  // bench_13 sensory alignment C_{t-1} for drift detection
+    double mean_align = 0.0;
 
     std::vector<Quat> stack_spin;
     std::array<int, 18> stack_opener{};
@@ -933,9 +934,8 @@ struct PMADCartridge {
             st.phi_depth = std::max(0.0, st.phi_depth - d_theta_d);
         }
         
-        // up to here ?
 
-        // 1. Emergent Kuramoto Order Parameter R_slow -> Adaptive Timescales (replaces static 0.85/0.98/0.35)
+        // 1. Emergent Kuramoto Order Parameter R_slow -> Adaptive Timescales
         double r_w = 0.0, r_x = 0.0, r_y = 0.0, r_z = 0.0;
         for (int j = 0; j < N_spin; ++j) {
             r_w += st.slow_q[j].w;
@@ -944,7 +944,14 @@ struct PMADCartridge {
             r_z += st.slow_q[j].z;
         }
         double R_slow = std::sqrt(r_w * r_w + r_x * r_x + r_y * r_y + r_z * r_z) * inv_Nspin;
-        double drift_gate = (t >= 2 && cur_align < 0.45 && st.prev_align < 0.45) ? 0.78 : 1.0;
+
+        double drift_thresh = 0.72 * st.mean_align;
+        bool drift_confirmed = (t >= 2 && cur_align < drift_thresh && st.prev_align < drift_thresh);
+        double drift_gate = drift_confirmed ? 0.05 : 1.0;
+        st.mean_align = 0.90 * st.mean_align + 0.10 * cur_align;
+        st.prev_align = cur_align;
+
+
         const double eff_a_slow = drift_gate * (0.80 + 0.192 * std::min(1.0, R_slow * (0.5 + 0.5 * cur_align)));
         const double eff_a_fast = 0.12 + 0.08 * (1.0 - cur_align);
         const double eff_mix_slow = 0.22 + 0.26 * std::min(1.0, R_slow);
@@ -1237,7 +1244,10 @@ struct PMADCartridge {
                 }
                 top_idx[m] = best_k;
             }
+            const double beta_look = 1.15 * rg_v_scale * (0.85 + 0.30 * R_slow);
             const Quat* active_stk = (st.stack_depth > 0) ? &st.stack_spin[st.stack_depth * N_spin] : nullptr;
+            double w_stk = active_stk ? std::min(0.45, 0.12 * static_cast<double>(st.stack_depth)) : 0.0;
+
             for (int m = 0; m < n_top; ++m) {
                 int k = top_idx[m];
                 if (k < 0) continue;
@@ -1250,21 +1260,24 @@ struct PMADCartridge {
 
                 double coh_slow = 0.0, coh_stk = 0.0, coh_step2 = 0.0;
                 for (int j = 0; j < N_spin; ++j) {
-                    Quat vf = q_slerp_lin(q_mul(vq[j], st.fast_q[j]), vq[j], 0.85);
-                    Quat vs = q_slerp_lin(st.slow_q[j], q_mul(vq[j], st.slow_q[j]), 0.02);
-                    Quat vc = q_slerp_lin(vf, vs, 0.35);
+                    Quat vf = q_slerp_lin(q_mul(vq[j], st.fast_q[j]), vq[j], 1.0 - eff_a_fast);
+                    Quat vs = q_slerp_lin(st.slow_q[j], q_mul(vq[j], st.slow_q[j]), 1.0 - eff_a_slow);
+                    Quat vc = q_slerp_lin(vf, vs, eff_mix_slow);
                     coh_slow += std::abs(vc.w * st.slow_q[j].w + vc.x * st.slow_q[j].x + vc.y * st.slow_q[j].y + vc.z * st.slow_q[j].z);
                     if (active_stk) coh_stk += std::abs(vc.w * active_stk[j].w + vc.x * active_stk[j].x + vc.y * active_stk[j].y + vc.z * active_stk[j].z);
                     if (wq) coh_step2 += std::abs(vc.w * wq[j].w + vc.x * wq[j].x + vc.y * wq[j].y + vc.z * wq[j].z);
                 }
-                double look_score = 0.45 * (coh_slow * inv_Nspin) +
-                                    (active_stk ? 0.25 * (coh_stk * inv_Nspin) : 0.0) +
-                                    (wq ? 0.30 * (coh_step2 * inv_Nspin) : 0.0);
+                double w_step2 = wq ? 0.30 : 0.0;
+                double w_slow = std::max(0.15, 1.0 - w_stk - w_step2);
+                double look_score = (w_slow * (coh_slow * inv_Nspin) +
+                                     (active_stk ? w_stk * (coh_stk * inv_Nspin) : 0.0) +
+                                     (wq ? w_step2 * (coh_step2 * inv_Nspin) : 0.0)) / (w_slow + w_stk + w_step2);
                 double old_w = out_cand_probs[k];
-                double new_w = old_w * std::exp(1.15 * look_score);
+                double new_w = old_w * std::exp(beta_look * look_score);
                 out_cand_probs[k] = new_w;
                 sum_raw_bg += (new_w - old_w);
             }
+
         }
 
         auto ensure_cand = [&](int tok) {

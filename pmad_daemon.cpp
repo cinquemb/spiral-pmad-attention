@@ -709,7 +709,7 @@ int main(int argc, char** argv) {
             std::vector<int> r_toks;
             int id = 0;
             while (iss >> id) r_toks.push_back(id);
-            auto matches = pmad::functor_project_episodes(*it->second, r_toks, 3);
+            auto matches = pmad::functor_project_episodes(*it->second, r_toks, 24);
             std::cout << "{\"status\":\"ok\",\"cmd\":\"FUNCTOR_MAP\",\"matches\":[";
             for (size_t i = 0; i < matches.size(); ++i) {
                 if (i > 0) std::cout << ",";

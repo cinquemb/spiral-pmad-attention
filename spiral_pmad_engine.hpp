@@ -862,7 +862,7 @@ struct PMADCartridge {
             for (size_t i = ans_start; i < tokens.size(); ++i) {
                 ep.tokens.push_back(std::max(0, std::min(V - 1, tokens[i])));
             }
-            if (episode_bank.size() >= 16384) {
+            if (episode_bank.size() >= 200000) {
                 episode_bank.erase(episode_bank.begin());
                 episode_bank.push_back(std::move(ep));
                 rebuild_episode_index();

@@ -85,7 +85,8 @@ def main():
     temp = args.temp
     chat_history_ids: list[int] = []
 
-    print("\nCommands: /prove <thm>, /fix <file.lean>, /use <cart>, /learn <text>, /save <path>, /reset, /temp <val>, /tokens <n>, /list, /quit\n")
+    print("\nCommands: /prove <thm>, /fix <file.lean>, /asklean <text>, /calc <math>, /use <cart>, /learn <text>, /save <path>, /reset, /temp <val>, /tokens <n>, /list, /quit\n")
+
 
 
     try:
@@ -200,7 +201,7 @@ def main():
                     thm_header = thm_header.rstrip(":= ") + " := by"
                 prompt_ids = tok.encode(thm_header + "\n  ")
 
-                res = send_cmd(proc, f"BEAMS {max_new} {temp} " + " ".join(map(str, prompt_ids)))
+                res = send_cmd(proc, f"LEAN_BEAMS {max_new} {temp} " + " ".join(map(str, prompt_ids)))
                 cand_beams = res.get("beams") or []
                 candidates = []
                 for b_ids in cand_beams:
@@ -263,6 +264,7 @@ def main():
                         print(f"[lean diagnostic] {last_err}")
                 continue
             if user_input.startswith("/fix "):
+                import heapq
                 rel_file = user_input.split(None, 1)[1].strip()
                 lean_dir = "../PMAD-lean" if os.path.isdir("../PMAD-lean") else "."
                 target_path = rel_file if os.path.isfile(rel_file) else os.path.join(lean_dir, rel_file)
@@ -276,192 +278,553 @@ def main():
                 print(f"[fix] Checking {target_path} with lake env lean...")
                 diag = subprocess.run(
                     ["lake", "env", "lean", os.path.relpath(target_path, lean_dir)],
-                    cwd=lean_dir, capture_output=True, text=True, timeout=90,
+                    cwd=lean_dir, capture_output=True, text=True, timeout=120,
                 )
+                diag_all = (diag.stdout + "\n" + diag.stderr).strip()
                 if diag.returncode == 0 and "sorry" not in "".join(orig_lines):
                     print("[fix] File already compiles cleanly with zero errors and no sorry!")
                     continue
 
                 err_line = len(orig_lines)
                 err_msg = ""
-                for ln in (diag.stdout + "\n" + diag.stderr).splitlines():
-                    m = re.search(r":(\d+):(\d+):\s*error:\s*(.*)", ln)
+                for ln in diag_all.splitlines():
+                    m = re.search(r":(\d+):(\d+):\s*error(?:\([^)]+\))?:\s*(.*)", ln)
                     if m:
                         err_line = int(m.group(1))
                         err_msg = m.group(3).strip()
                         break
                 for idx_l, txt_l in enumerate(orig_lines, 1):
-                    if "sorry" in txt_l and idx_l < err_line:
+                    if "sorry" in txt_l and idx_l <= err_line:
                         err_line = idx_l
                         err_msg = "sorry placeholder"
                         break
 
                 print(f"[fix] First issue at line {err_line}: {err_msg or 'incomplete proof'}")
-                prefix_text = "".join(orig_lines[: max(1, err_line - 1)]).rstrip() + "\n  "
+
+                # Preserve exact indentation of the partial proof at `err_line`
+                raw_err_ln = orig_lines[err_line - 1] if 1 <= err_line <= len(orig_lines) else "  "
+                indent_match = re.match(r"^(\s*)", raw_err_ln)
+                indent_str = indent_match.group(1) if indent_match and indent_match.group(1) else "  "
+                prefix_text = "".join(orig_lines[: max(1, err_line - 1)]).rstrip() + "\n" + indent_str
                 tail_context = "".join(orig_lines[max(0, err_line - 28) : max(1, err_line - 1)])
-                prompt_ids = tok.encode(tail_context.rstrip() + "\n  ")
-                res = send_cmd(proc, f"BEAMS {max_new} {temp} " + " ".join(map(str, prompt_ids)))
-                candidates = []
-                for b_ids in (res.get("beams") or []):
-                    tac = tok.decode(b_ids)
-                    for stop_kw in ["\ntheorem ", "\nlemma ", "\ndef ", "\n/--", "\nend ", "\nsection "]:
-                        pos = tac.find(stop_kw)
-                        if pos != -1:
-                            tac = tac[:pos]
-                    tac = tac.strip()
-                    if tac and "sorry" not in tac and "axiom " not in tac:
-                        candidates.append(tac)
-                for atomic_tac in ["simp", "ring", "linarith", "norm_num", "omega", "aesop", "nlinarith"]:
-                    if atomic_tac not in candidates:
-                        candidates.append(atomic_tac)
-                
-                fixed = False
-                for idx, tac in enumerate(candidates, 1):
+
+                # Harvest local definitions from the file & PMADLean workspace for transitive unfolding
+                known_defs: set[str] = set()
+                def_bodies: dict[str, str] = {}
+                sources_to_scan = ["".join(orig_lines)]
+                search_root = os.path.join(lean_dir, "PMADLean") if os.path.isdir(os.path.join(lean_dir, "PMADLean")) else lean_dir
+                for root_d, _, files in os.walk(search_root):
+                    for fn in files:
+                        if fn.endswith(".lean"):
+                            sources_to_scan.append(open(os.path.join(root_d, fn), "r", encoding="utf-8", errors="ignore").read())
+                for src in sources_to_scan:
+                    for dm in re.finditer(
+                        r"\b(?:noncomputable\s+)?(?:def|structure|abbrev)\s+([A-Za-z_][A-Za-z0-9_']*)\b([^=]*):=\s*(.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|noncomputable\s|structure\s|end\s)|\Z)",
+                        src,
+                        re.DOTALL,
+                    ):
+                        known_defs.add(dm.group(1))
+                        def_bodies[dm.group(1)] = dm.group(3).strip()
+
+                # Extract the active theorem header & initial `⊢ ...` goal state at `err_line`
+                active_thm_hdr = ""
+                for ln_prev in reversed(orig_lines[:err_line]):
+                    if ln_prev.lstrip().startswith(("theorem ", "lemma ")):
+                        active_thm_hdr = ln_prev.strip()
+                        break
+
+                init_goal = ""
+                if "⊢" in diag_all:
+                    init_goal = "⊢" + diag_all.split("⊢", 1)[1].split("\n\n")[0].strip()
+                if not init_goal:
+                    # Probe initial `⊢` goal state via `skip`
+                    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf0:
+                        tf0.write(prefix_text + "skip\n")
+                        tmp0 = tf0.name
+                    try:
+                        chk0 = subprocess.run(["lake", "env", "lean", os.path.basename(tmp0)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
+                        out0 = (chk0.stdout + "\n" + chk0.stderr)
+                        if "⊢" in out0:
+                            init_goal = "⊢" + out0.split("⊢", 1)[1].split("\n\n")[0].strip()
+                    finally:
+                        if os.path.exists(tmp0):
+                            os.remove(tmp0)
+
+                # Transitively collect definitions referenced in the active goal
+                goal_syms = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", active_thm_hdr + " " + init_goal))
+                matched_defs_set = set(goal_syms & known_defs)
+                frontier = list(matched_defs_set)
+                while frontier:
+                    cur_d = frontier.pop()
+                    for dep_sym in re.findall(r"[A-Za-z_][A-Za-z0-9_']*", def_bodies.get(cur_d, "")):
+                        if dep_sym in known_defs and dep_sym not in matched_defs_set:
+                            matched_defs_set.add(dep_sym)
+                            frontier.append(dep_sym)
+
+                ordered_defs = sorted(matched_defs_set, key=lambda d: len(def_bodies.get(d, "")), reverse=True)
+                unfold_steps = [f"unfold {d}" for d in ordered_defs] + ([f"unfold {' '.join(ordered_defs)}"] if len(ordered_defs) > 1 else [])
+
+                # Build isolated file header (imports/opens/defs before the active theorem) for fast batching
+                thm_start_idx = err_line - 1
+                while thm_start_idx > 0 and not orig_lines[thm_start_idx].lstrip().startswith(("theorem ", "lemma ")):
+                    thm_start_idx -= 1
+                file_preamble = "".join(orig_lines[:thm_start_idx])
+                thm_partial = "".join(orig_lines[thm_start_idx : max(thm_start_idx + 1, err_line - 1)]).rstrip() + "\n" + indent_str
+
+                def run_fix_batch(tactics_list: list[str], cur_prefix: str) -> list[tuple[str, bool, str]]:
+                    if not tactics_list:
+                        return []
+                    blocks = []
+                    for idx, tac in enumerate(tactics_list):
+                        thm_i = re.sub(r"\b(theorem|lemma)\s+([A-Za-z0-9_']+)", rf"\1 fix_cand_{idx}", thm_partial, count=1)
+                        tac_indented = tac.replace("\n", "\n" + indent_str)
+                        blocks.append(f"{thm_i}{cur_prefix}{tac_indented}")
                     with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
-                        tf.write(prefix_text + tac + "\n")
+                        tf.write(file_preamble + "\n\n".join(blocks) + "\n")
                         tmp_p = tf.name
                     try:
-                        chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
-                        if chk.returncode == 0:
-                            print(f"[fix] VERIFIED on candidate #{idx}!\n```lean\n{tac}\n```")
-                            v_ids = tok.encode(f"User: Fix line {err_line}\nAssistant:\n{tac}\n\n")
-                            if len(v_ids) >= 6:
-                                send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, v_ids)))
-                            fixed = True
-                            break
+                        chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=120)
+                        out_all = (chk.stdout + "\n" + chk.stderr)
+                        line_to_idx: dict[int, int] = {}
+                        cur_ln = file_preamble.count("\n") + 1
+                        for idx, blk in enumerate(blocks):
+                            n_lns = blk.count("\n") + 1
+                            for l in range(cur_ln, cur_ln + n_lns + 1):
+                                line_to_idx[l] = idx
+                            cur_ln += n_lns + 1
+
+                        idx_msgs: dict[int, list[str]] = {i: [] for i in range(len(tactics_list))}
+                        cur_target = -1
+                        for ln in out_all.splitlines():
+                            m_loc = re.match(r"^[^:]+:(\d+):\d+:", ln)
+                            if m_loc:
+                                cur_target = line_to_idx.get(int(m_loc.group(1)), -1)
+                            if cur_target >= 0:
+                                idx_msgs[cur_target].append(ln)
+
+                        results = []
+                        for idx, tac in enumerate(tactics_list):
+                            msg = "\n".join(idx_msgs[idx]).strip()
+                            if not msg:
+                                results.append((tac, True, ""))
+                            elif "unsolved goals" in msg and "⊢" in msg:
+                                g_state = "⊢" + msg.split("⊢", 1)[1].split("\n\n")[0].strip()
+                                results.append((tac, False, g_state))
+                            else:
+                                results.append((tac, False, ""))
+                        return results
+                    except subprocess.TimeoutExpired:
+                        return []
                     finally:
                         if os.path.exists(tmp_p):
                             os.remove(tmp_p)
-                if not fixed:
-                    print("[fix] No candidate verified yet.")
-                continue
-            if user_input.startswith("/asklean "):
-                q_text = user_input.split(None, 1)[1].strip()
-                ans_res = send_cmd(proc, f"PREDICT {min(max_new + 64, 220)} {temp} " + " ".join(map(str, tok.encode(f"User: {q_text}\nAssistant:"))))
-                gen_ids = ans_res.get("generated", [])
-                draft_reply = tok.decode(gen_ids).strip()
-                print(f"draft> {draft_reply}\n[asklean] Lifting resonant Lean 4 candidate into lake env lean...")
-                
-                def clean_lean_candidate(raw_body: str) -> str:
-                    cand = ("theorem emergent_claim " + raw_body).split("\n\n")[0].strip()
-                    for stop_kw in ["\ntheorem ", "\nlemma ", "\ndef ", "\nnoncomputable ", "\ncomputable ", "\n/--", "\nend ", "\nsection "]:
-                        pos = cand.find(stop_kw)
-                        if pos != -1:
-                            cand = cand[:pos]
-                    head_part, sep, body_part = cand.partition(":= by")
-                    tail_after_thm = head_part[len("theorem emergent_claim"):].split(":=", 1)[0]
-                    tail_after_thm = re.sub(r"\b(noncomputable|computable|def|theorem|lemma)\b", " ", tail_after_thm)
-                    tail_after_thm = re.sub(r"([a-zA-Z0-9_]+)\?", r"\1", tail_after_thm)
-                    head_part = "theorem emergent_claim" + re.sub(r"[ \t]+", " ", tail_after_thm).rstrip()
-                    for open_c, close_c in [("(", ")"), ("{", "}"), ("[", "]")]:
-                        diff = head_part.count(open_c) - head_part.count(close_c)
-                        if diff > 0:
-                            head_part += close_c * diff
-                    if ":" not in head_part[len("theorem emergent_claim"):]:
-                        head_part += " : True"
-                    ret_type = head_part.rsplit(":", 1)[1].strip()
-                    if not any(op in ret_type for op in ("=", "≤", "<", "≥", ">", "↔", "Prop", "IsPmadFlow", "UbiquitousResonance")):
-                        head_part = head_part.rsplit(":", 1)[0].rstrip() + f" : 0 ≤ ‖({ret_type})‖"
-                    tac_part = body_part.strip() if sep else "exact?"
-                    if not tac_part or "sorry" in tac_part or "axiom" in tac_part:
-                        tac_part = "exact?"
-                    return f"{head_part} := by\n  {tac_part}"
-                    
-                m_thm = re.search(r"(theorem\s+[a-zA-Z0-9_']+.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|noncomputable\s|end\s)|\Z)", draft_reply + "\nend ", re.DOTALL)
-                cand_from_draft = m_thm.group(1).strip() if m_thm else ""
-                is_clean_draft = (
-                    ":= by" in cand_from_draft
-                    and "-/" not in cand_from_draft
-                    and cand_from_draft.count("{") == cand_from_draft.count("}")
-                    and cand_from_draft.count("(") == cand_from_draft.count(")")
-                )
-                if is_clean_draft:
-                    best_cand = cand_from_draft
-                else:
-                    # Check if q_text already states a formal Lean 4 relation (e.g. "spinorDistSq u v = spinorDistSq v u")
-                    m_rel = re.search(r"([A-Za-z_][A-Za-z0-9_'.\s\(\)]+(?:=|≤|<|≥|>|↔)[A-Za-z_0-9_'.\s\(\)\+\-\*\^]+)$", q_text.strip())
-                    if m_rel and any(sym in m_rel.group(1) for sym in ("spinorDistSq", "phaseInnerProduct", "colimitPushoutEnergy", "weightedSpinorBarycenter", "SubspaceHyperAngle")):
-                        goal_expr = m_rel.group(1).strip()
-                        vars_used = sorted(set(re.findall(r"\b([a-z])\b", goal_expr)))
-                        var_decl = f"({' '.join(vars_used)} : Fin N → ℝ) " if vars_used else ""
-                        best_cand = f"theorem emergent_claim {{N : ℕ}} {var_decl}: {goal_expr} := by\n  unfold spinorDistSq phaseInnerProduct; simp; ring"
-                    else:
-                        f_res = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(q_text))))
-                        ctx_snips = []
-                        for m in (f_res.get("matches") or [])[:3]:
-                            if m.get("tokens"):
-                                for ln in tok.decode(m["tokens"]).splitlines():
-                                    if ln.strip().startswith(("theorem ", "def ", "structure ", "noncomputable def ")):
-                                        ctx_snips.append(ln.strip())
-                                        break
-                        seed_prompt = "\n".join(ctx_snips[:2]) + f"\n-- Formalize: {q_text}\ntheorem emergent_claim {{N : ℕ}} ("
-                        f_beams = send_cmd(proc, f"BEAMS {min(max_new, 96)} 0.25 " + " ".join(map(str, tok.encode(seed_prompt)))).get("beams") or []
-                        best_cand = clean_lean_candidate("{N : ℕ} (" + tok.decode(f_beams[0])) if f_beams else ""
 
-                if not best_cand:
-                    print("[Lean 4] No formal candidate generated.\n")
-                    continue
+                def fix_heuristic(g_txt: str, depth: int) -> float:
+                    return 10.0 * max(1, g_txt.count("⊢")) + 0.05 * len(g_txt) + 1.5 * depth
+
+                pq: list[tuple[float, int, int, list[str], str]] = []
+                tie_counter = 0
+                heapq.heappush(pq, (fix_heuristic(init_goal, 0), 0, tie_counter, [], init_goal))
+                visited_goals: set[str] = {init_goal}
+
+                fixed_tactic = ""
+                best_partial = ""
+                max_expansions = 8
+                max_depth = 5
+                expansions = 0
+
+                while pq and expansions < max_expansions and not fixed_tactic:
+                    _, depth, _, prefix_tacs, cur_goal = heapq.heappop(pq)
+                    if depth >= max_depth:
+                        continue
+                    expansions += 1
+                    cur_prefix = ("\n" + indent_str).join(prefix_tacs) + ("\n" + indent_str if prefix_tacs else "")
+                    goal_ids = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", tail_context + " " + cur_goal))
+
+                    def valid_fix_tac(t_line: str) -> bool:
+                        t_s = t_line.strip()
+                        if len(t_s) < 2 or t_s.startswith(("--", ")", "]", "}", "|", "_")):
+                            return False
+                        if any(b in t_s for b in ("sorry", "axiom", "exact?", "apply?", "User:", "Assistant:", "import ", "$", ":=")):
+                            return False
+                        for tok_id in re.findall(r"\b(h[A-Za-z0-9_']+)\b", t_s):
+                            if tok_id not in goal_ids:
+                                return False
+                        return True
+
+                    fm_step = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(active_thm_hdr + "\n" + cur_goal)))).get("matches") or []
+                    step_retrieved = []
+                    for m_ep in fm_step:
+                        if m_ep.get("tokens"):
+                            ep_txt = tok.decode(m_ep["tokens"])
+                            if ":= by" in ep_txt:
+                                body = ep_txt.split(":= by", 1)[1].split("\n\n")[0].strip()
+                                for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                                    if stop_kw in body:
+                                        body = body[: body.find(stop_kw)].strip()
+                                if valid_fix_tac(body) and body not in step_retrieved:
+                                    step_retrieved.append(body)
+                                for ln in body.splitlines():
+                                    ln_s = ln.strip()
+                                    if valid_fix_tac(ln_s) and ln_s not in step_retrieved:
+                                        step_retrieved.append(ln_s)
+
+                    prompt_ids = tok.encode((tail_context.rstrip() + "\n" + indent_str + cur_prefix).rstrip() + "\n" + indent_str)
+                    res = send_cmd(proc, f"LEAN_BEAMS {max_new} {temp} " + " ".join(map(str, prompt_ids)))
+                    step_beams = []
+                    for b_ids in (res.get("beams") or []):
+                        bt = tok.decode(b_ids).split("\n\n")[0].strip()
+                        for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                            if stop_kw in bt:
+                                bt = bt[: bt.find(stop_kw)].strip()
+                        if valid_fix_tac(bt) and bt not in step_beams:
+                            step_beams.append(bt)
+                        for ln in bt.splitlines():
+                            ln_s = ln.strip()
+                            if valid_fix_tac(ln_s) and ln_s not in step_beams:
+                                step_beams.append(ln_s)
+
+                    leaf_fallbacks = [
+                        "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop",
+                        "exact Finset.sum_nonneg (fun i _ => mul_self_nonneg _)",
+                        "exact Finset.sum_nonneg (fun i _ => sq_nonneg _)",
+                        "apply Finset.sum_congr rfl; intro i _; ring",
+                        "exact Real.sqrt_nonneg _",
+                    ]
+                    step_cands = unfold_steps + step_beams + step_retrieved + leaf_fallbacks
+                    unique_cands = [
+                        t for t in dict.fromkeys(step_cands)
+                        if t not in prefix_tacs and not (t == "constructor" and ("≤" in cur_goal or "≥" in cur_goal))
+                    ]
+
+                    for tac, passed, new_goal in run_fix_batch(unique_cands, cur_prefix):
+                        tac_indented = tac.replace("\n", "\n" + indent_str)
+                        full_completion = f"{cur_prefix}{tac_indented}"
+                        if passed:
+                            # Standalone verification check on the full prefix_text + completion
+                            with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf_v:
+                                tf_v.write(prefix_text + full_completion + "\n")
+                                tmp_v = tf_v.name
+                            try:
+                                chk_v = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_v)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
+                                if chk_v.returncode == 0:
+                                    fixed_tactic = full_completion
+                                    break
+                            finally:
+                                if os.path.exists(tmp_v):
+                                    os.remove(tmp_v)
+
+                        if new_goal and new_goal not in visited_goals and new_goal.strip() != "⊢ False":
+                            visited_goals.add(new_goal)
+                            best_partial = full_completion
+                            tie_counter += 1
+                            heapq.heappush(pq, (fix_heuristic(new_goal, depth + 1), depth + 1, tie_counter, prefix_tacs + [tac], new_goal))
+                            print(f"[fix bfs {expansions} d={depth+1}] `{tac.splitlines()[0][:50]}` -> {new_goal.splitlines()[0][:85]}")
+
+                if fixed_tactic:
+                    print(f"[fix] VERIFIED via batched BFS!\n```lean\n{fixed_tactic}\n```")
+                    v_ids = tok.encode(f"User: Fix line {err_line}\nAssistant:\n{fixed_tactic}\n\n")
+                    if len(v_ids) >= 6:
+                        send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, v_ids)))
+                else:
+                    print(f"[fix] No complete proof verified yet.{f' Best partial:\n```lean\n{best_partial}\n```' if best_partial else ''}")
+                continue
+
+            if user_input.startswith("/asklean "):
+                import heapq
+                q_text = user_input.split(None, 1)[1].strip()
+                print("[asklean] Synthesizing resonant Lean 4 theorem & proof...")
 
                 lean_dir = "../PMAD-lean" if os.path.isdir("../PMAD-lean") else "."
                 hdr = (
                     "import PMADLean.Functor\nimport PMADLean.Dynamics\nimport PMADLean.Metrics\n"
                     "import Mathlib.Tactic\nopen PMADLean PMADLean.Functor PMADLean.Dynamics PMADLean.Metrics\n\n"
                 )
-                MATHLIB_TACS = [
-                    "unfold spinorDistSq phaseInnerProduct; apply Finset.sum_congr rfl; intro i _; ring",
-                    "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop", "exact?", "apply?",
-                ]
-                ok_lean = None
-                head_by = best_cand.split(":= by", 1)[0].rstrip() + " := by\n  "
-                # Seed initial proof candidates from PMAD BEAMS first!
-                init_beams = send_cmd(proc, f"BEAMS {min(max_new, 64)} 0.25 " + " ".join(map(str, tok.encode(head_by)))).get("beams") or []
-                beam_tacs = []
-                for b_ids in init_beams:
-                    bt = tok.decode(b_ids).split("\n\n")[0].strip()
-                    for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
-                        if stop_kw in bt:
-                            bt = bt[: bt.find(stop_kw)].strip()
-                    if bt and "sorry" not in bt and "axiom" not in bt:
-                        beam_tacs.append(bt)
 
-                for attempt in range(1, 6):
-                    cands = [best_cand] + [head_by + t for t in (beam_tacs + MATHLIB_TACS)]
-                    seen_c = set()
-                    last_diag = ""
-                    for cand in cands:
-                        if cand in seen_c or any(bad in cand for bad in ("sorry", "axiom ", ": True", "trivial")):
+                # Dynamically harvest defined symbols, full signatures, and bodies from local .lean files
+                known_defs: set[str] = set()
+                def_sigs: dict[str, str] = {}
+                def_bodies: dict[str, str] = {}
+                search_root = os.path.join(lean_dir, "PMADLean") if os.path.isdir(os.path.join(lean_dir, "PMADLean")) else lean_dir
+                for root_d, _, files in os.walk(search_root):
+                    for fn in files:
+                        if not fn.endswith(".lean"):
                             continue
-                        seen_c.add(cand)
-                        with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
-                            tf.write(hdr + cand + "\n")
-                            tmp_p = tf.name
-                        try:
-                            chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
-                            out_all = (chk.stdout + "\n" + chk.stderr).strip()
-                            if chk.returncode == 0 and "exact?" not in cand and "apply?" not in cand:
-                                ok_lean = cand
-                                break
-                            m_try = re.search(r"Try this:\s*(.+)", out_all)
-                            if m_try and "sorry" not in m_try.group(1):
-                                suggested_tac = re.sub(r"^\[[^\]]+\]\s*", "", m_try.group(1).strip())
-                                if suggested_tac not in cand:
-                                    best_cand = head_by + suggested_tac
-                                    print(f"[iter {attempt}/5] Mathlib oracle: {suggested_tac}")
-                            if out_all:
-                                last_diag = out_all.splitlines()[0][:100]
-                        finally:
-                            if os.path.exists(tmp_p):
-                                os.remove(tmp_p)
-                    if ok_lean:
-                        send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, tok.encode(f"User: {q_text}\nAssistant:\n{ok_lean}\n\n"))))
-                        break
-                    # Ask BEAMS to synthesize a fresh proof body guided by the Lean diagnostic
-                    nb = send_cmd(proc, "BEAMS 64 0.35 " + " ".join(map(str, tok.encode(f"-- Hint: {last_diag}\n{head_by}")))).get("beams") or []
-                    beam_tacs = [tok.decode(b).split("\n\n")[0].strip() for b in nb if b]
-                    print(f"[iter {attempt}/5] BEAMS refining proof ({last_diag or 'searching'})...")
-                print(f"[Lean 4 Verified ✓]\n```lean\n{ok_lean}\n```\n" if ok_lean else f"[Lean 4] Best emergent candidate:\n```lean\n{best_cand}\n```\n")
-                continue
+                        src = open(os.path.join(root_d, fn), "r", encoding="utf-8", errors="ignore").read()
+                        for dm in re.finditer(
+                            r"\b((?:noncomputable\s+)?(?:def|structure|abbrev)\s+([A-Za-z_][A-Za-z0-9_']*)\b([^=]*)):=\s*(.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|noncomputable\s|structure\s|end\s)|\Z)",
+                            src,
+                            re.DOTALL,
+                        ):
+                            full_sig, d_name, d_body = dm.group(1).strip(), dm.group(2), dm.group(4).strip()
+                            known_defs.add(d_name)
+                            def_sigs[d_name] = re.sub(r"\s+", " ", full_sig)
+                            def_bodies[d_name] = d_body
 
+                def check_header_valid(thm_hdr: str) -> bool:
+                    # Type-check theorem signature in Lean 4 using `:= by sorry` before proof search
+                    clean_h = thm_hdr.split(":= by", 1)[0].rstrip() + " := by\n  sorry\n"
+                    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
+                        tf.write(hdr + clean_h)
+                        tmp_p = tf.name
+                    try:
+                        chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=120)
+                        out_h = (chk.stdout + "\n" + chk.stderr).strip()
+                        return ("error:" not in out_h) and ("error(" not in out_h)
+                    except subprocess.TimeoutExpired:
+                        return False
+                    finally:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
+
+                def sanitize_header(raw_hdr: str) -> str:
+                    h = raw_hdr.split(":= by", 1)[0].split(":=", 1)[0].strip()
+                    if not h.startswith("theorem "):
+                        h = "theorem emergent_claim " + h
+                    for open_c, close_c in [("(", ")"), ("{", "}"), ("[", "]")]:
+                        diff = h.count(open_c) - h.count(close_c)
+                        if diff > 0:
+                            h += close_c * diff
+                    return h + " := by"
+
+                # Build type-generic candidate headers from:
+                # (a) Explicit formula + inferred parameter types from harvested def_sigs / polymorphic types
+                # (b) FUNCTOR_MAP context + LEAN_BEAMS signature synthesis
+                header_cands: list[str] = []
+                m_rel = re.search(r"([A-Za-z0-9_\(][A-Za-z0-9_'.\s\(\)\+\-\*\^]+(?:=|≤|<|≥|>|↔)[A-Za-z_0-9_'.\s\(\)\+\-\*\^]+)$", q_text.strip())
+
+                if m_rel:
+                    goal_expr = m_rel.group(1).strip()
+                    goal_syms = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", goal_expr))
+                    matched_sig_defs = [d for d in goal_syms if d in def_sigs]
+                    vars_used = sorted(set(re.findall(r"\b([a-z])\b", goal_expr)))
+
+                    inferred_types: list[str] = []
+                    for d in matched_sig_defs:
+                        for b_m in re.finditer(r"\([^:]+:\s*([^)]+)\)", def_sigs[d]):
+                            t_str = b_m.group(1).strip()
+                            if t_str not in inferred_types:
+                                inferred_types.append(t_str)
+                    for fallback_t in ("ℝ", "ℕ", "ℤ", "Fin N → ℝ"):
+                        if fallback_t not in inferred_types:
+                            inferred_types.append(fallback_t)
+
+                    for cand_t in inferred_types:
+                        needs_N = ("Fin N" in cand_t or "Trajectory N" in cand_t or any("{N" in def_sigs.get(d, "") for d in matched_sig_defs))
+                        n_b = "{N : ℕ} " if needs_N else ""
+                        v_b = f"({' '.join(vars_used)} : {cand_t}) " if vars_used else ""
+                        header_cands.append(f"theorem emergent_claim {n_b}{v_b}: {goal_expr} := by")
+
+                f_res = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(q_text))))
+                ctx_snips = []
+                for m in (f_res.get("matches") or [])[:4]:
+                    if m.get("tokens"):
+                        for ln in tok.decode(m["tokens"]).splitlines():
+                            st_ln = ln.strip()
+                            if st_ln.startswith(("theorem ", "def ", "structure ", "noncomputable def ")):
+                                ctx_snips.append(st_ln)
+                                break
+                for prefix_seed in ("theorem emergent_claim {", "theorem emergent_claim ("):
+                    seed_prompt = "\n".join(ctx_snips[:2]) + f"\n-- {q_text}\n{prefix_seed}"
+                    f_beams = send_cmd(proc, f"LEAN_BEAMS {min(max_new, 64)} 0.25 " + " ".join(map(str, tok.encode(seed_prompt)))).get("beams") or []
+                    for b_ids in f_beams:
+                        raw_h = prefix_seed + tok.decode(b_ids).split("\n\n")[0]
+                        if "$" in raw_h or "Prove that" in raw_h or "for which" in raw_h:
+                            continue
+                        sh = sanitize_header(raw_h)
+                        if ":" in sh[len("theorem emergent_claim"):] and sh not in header_cands:
+                            header_cands.append(sh)
+
+                valid_header = ""
+                for h_cand in header_cands[:6]:
+                    if check_header_valid(h_cand):
+                        valid_header = h_cand
+                        break
+
+                if not valid_header:
+                    print(f"[Lean 4] Could not synthesize a well-typed theorem header yet. Top candidate:\n```lean\n{header_cands if header_cands else ''}\n```\n")
+                    continue
+
+                print(f"[asklean] Type-checked header: {valid_header}")
+                head_by = valid_header + "\n  "
+                goal_part = valid_header.split(":= by", 1)[0].rsplit(":", 1)[-1]
+
+                # Transitively expand all local definitions referenced in the type-checked header
+                head_syms = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", valid_header))
+                matched_defs_set = set(head_syms & known_defs)
+                frontier = list(matched_defs_set)
+                while frontier:
+                    cur_d = frontier.pop()
+                    for dep_sym in re.findall(r"[A-Za-z_][A-Za-z0-9_']*", def_bodies.get(cur_d, "")):
+                        if dep_sym in known_defs and dep_sym not in matched_defs_set:
+                            matched_defs_set.add(dep_sym)
+                            frontier.append(dep_sym)
+
+                def run_lean_batch(tactics_list: list[str], cur_prefix: str) -> list[tuple[str, bool, str]]:
+                    # Evaluates all candidate tactics in ONE `lake env lean` process (~2.5s total for 50+ tactics)
+                    blocks = []
+                    for idx, tac in enumerate(tactics_list):
+                        thm_i = valid_header.replace("theorem emergent_claim", f"theorem cand_{idx}", 1)
+                        blocks.append(f"{thm_i}\n  {cur_prefix}{tac}")
+                    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
+                        tf.write(hdr + "\n\n".join(blocks) + "\n")
+                        tmp_p = tf.name
+                    try:
+                        chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=90)
+                        out_all = (chk.stdout + "\n" + chk.stderr)
+                        # Map each error/unsolved-goal block back to its `cand_idx` by line offset
+                        line_to_idx: dict[int, int] = {}
+                        cur_ln = hdr.count("\n") + 1
+                        for idx, blk in enumerate(blocks):
+                            n_lns = blk.count("\n") + 1
+                            for l in range(cur_ln, cur_ln + n_lns + 1):
+                                line_to_idx[l] = idx
+                            cur_ln += n_lns + 1
+
+                        idx_msgs: dict[int, list[str]] = {i: [] for i in range(len(tactics_list))}
+                        cur_target = -1
+                        for ln in out_all.splitlines():
+                            m_loc = re.match(r"^[^:]+:(\d+):\d+:", ln)
+                            if m_loc:
+                                cur_target = line_to_idx.get(int(m_loc.group(1)), -1)
+                            if cur_target >= 0:
+                                idx_msgs[cur_target].append(ln)
+
+                        results = []
+                        for idx, tac in enumerate(tactics_list):
+                            msg = "\n".join(idx_msgs[idx]).strip()
+                            if not msg:
+                                results.append((tac, True, ""))
+                            elif "unsolved goals" in msg and "⊢" in msg:
+                                g_state = "⊢" + msg.split("⊢", 1)[1].split("\n\n")[0].strip()
+                                results.append((tac, False, g_state))
+                            else:
+                                results.append((tac, False, ""))
+                        return results
+                    except subprocess.TimeoutExpired:
+                        return []
+                    finally:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
+
+
+                # Topological order for unfolding: outer definitions before inner dependencies
+                ordered_defs = sorted(matched_defs_set, key=lambda d: len(def_bodies.get(d, "")), reverse=True)
+                unfold_steps = [f"unfold {d}" for d in ordered_defs] + ([f"unfold {' '.join(ordered_defs)}"] if len(ordered_defs) > 1 else [])
+
+                # Best-First Search Priority Queue over (priority_score, depth, tie_id, prefix_tacs, cur_goal)
+                # Lower priority_score = explored earlier (rewards fewer unsolved subgoals, shorter goals, and depth)
+                def goal_heuristic(g_txt: str, depth: int) -> float:
+                    n_subgoals = max(1, g_txt.count("⊢"))
+                    return 10.0 * n_subgoals + 0.05 * len(g_txt) + 1.5 * depth
+
+                init_goal = goal_part.strip()
+                pq: list[tuple[float, int, int, list[str], str]] = []
+                tie_counter = 0
+                heapq.heappush(pq, (goal_heuristic(init_goal, 0), 0, tie_counter, [], init_goal))
+                visited_goals: set[str] = {init_goal}
+
+                ok_lean = None
+                best_cand = f"{head_by}sorry"
+                max_expansions = 8
+                max_depth = 5
+                expansions = 0
+
+                while pq and expansions < max_expansions and not ok_lean:
+                    _, depth, _, prefix_tacs, cur_goal = heapq.heappop(pq)
+                    if depth >= max_depth:
+                        continue
+                    expansions += 1
+                    cur_prefix = ("\n  ".join(prefix_tacs) + "\n  ") if prefix_tacs else ""
+                    goal_ids = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", valid_header + cur_goal))
+
+                    def valid_tac_line(t_line: str) -> bool:
+                        t_s = t_line.strip()
+                        if len(t_s) < 2 or t_s.startswith(("--", ")", "]", "}", "|", "_")):
+                            return False
+                        if any(b in t_s for b in ("sorry", "axiom", "exact?", "apply?", "User:", "Assistant:", "import ", "$", ":=")):
+                            return False
+                        for tok_id in re.findall(r"\b(h[A-Za-z0-9_']+)\b", t_s):
+                            if tok_id not in goal_ids:
+                                return False
+                        return True
+
+
+                    fm_step = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(valid_header + "\n" + cur_goal)))).get("matches") or []
+                    step_retrieved = []
+                    for m_ep in fm_step:
+                        if m_ep.get("tokens"):
+                            ep_txt = tok.decode(m_ep["tokens"])
+                            if ":= by" in ep_txt:
+                                body = ep_txt.split(":= by", 1)[1].split("\n\n")[0].strip()
+                                for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                                    if stop_kw in body:
+                                        body = body[: body.find(stop_kw)].strip()
+                                if valid_tac_line(body) and body not in step_retrieved:
+                                    step_retrieved.append(body)
+                                for ln in body.splitlines():
+                                    ln_s = ln.strip()
+                                    if valid_tac_line(ln_s) and ln_s not in step_retrieved:
+                                        step_retrieved.append(ln_s)
+
+                    nb = send_cmd(proc, f"LEAN_BEAMS {min(max_new, 64)} 0.25 " + " ".join(map(str, tok.encode(f"-- Goal: {cur_goal}\n{head_by}{cur_prefix}")))).get("beams") or []
+                    step_beams = []
+                    for b_ids in nb:
+                        bt = tok.decode(b_ids).split("\n\n")[0].strip()
+                        for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                            if stop_kw in bt:
+                                bt = bt[: bt.find(stop_kw)].strip()
+                        if valid_tac_line(bt) and bt not in step_beams:
+                            step_beams.append(bt)
+                        for ln in bt.splitlines():
+                            ln_s = ln.strip()
+                            if valid_tac_line(ln_s) and ln_s not in step_beams:
+                                step_beams.append(ln_s)
+                                
+                    leaf_fallbacks = [
+                        "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num",
+                        "exact Finset.sum_nonneg (fun i _ => mul_self_nonneg _)",
+                        "exact Finset.sum_nonneg (fun i _ => sq_nonneg _)",
+                        "apply Finset.sum_congr rfl; intro i _; ring",
+                        "exact Real.sqrt_nonneg _",
+                    ]
+                    step_cands = unfold_steps + step_beams + step_retrieved + leaf_fallbacks
+
+                    unique_cands = [
+                        t for t in dict.fromkeys(step_cands)
+                        if t not in prefix_tacs and not (t == "constructor" and ("≤" in cur_goal or "≥" in cur_goal))
+                    ]
+                    for tac, passed, new_goal in run_lean_batch(unique_cands, cur_prefix):
+                        tac_indented = tac.replace("\n", "\n  ")
+                        trial_script = f"{head_by}{cur_prefix}{tac_indented}"
+                        if passed:
+                            # Standalone verification check to prevent batch-file line-shift false positives
+                            with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf_v:
+                                tf_v.write(hdr + trial_script + "\n")
+                                tmp_v = tf_v.name
+                            try:
+                                chk_v = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_v)], cwd=lean_dir, capture_output=True, text=True, timeout=60)
+                                if chk_v.returncode == 0:
+                                    ok_lean = trial_script
+                                    break
+                            finally:
+                                if os.path.exists(tmp_v):
+                                    os.remove(tmp_v)
+
+                        if new_goal and new_goal not in visited_goals and new_goal.strip() != "⊢ False":
+                            visited_goals.add(new_goal)
+                            best_cand = trial_script
+                            tie_counter += 1
+                            heapq.heappush(pq, (goal_heuristic(new_goal, depth + 1), depth + 1, tie_counter, prefix_tacs + [tac], new_goal))
+                            print(f"[bfs node {expansions} d={depth+1}] `{tac.splitlines()[0][:50]}` -> {new_goal.splitlines()[0][:85]}")
+
+
+                if ok_lean:
+                    send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, tok.encode(f"User: {q_text}\nAssistant:\n{ok_lean}\n\n"))))
+                    print(f"[Lean 4 Verified ✓]\n```lean\n{ok_lean}\n```\n")
+                else:
+                    print(f"[Lean 4] Best emergent candidate:\n```lean\n{best_cand}\n```\n")
+                continue
 
 
 

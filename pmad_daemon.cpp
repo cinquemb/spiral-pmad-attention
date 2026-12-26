@@ -158,9 +158,13 @@ int main(int argc, char** argv) {
                 std::cout << "{\"status\":\"error\",\"msg\":\"need >= 2 tokens\"}\n" << std::flush;
                 continue;
             }
-            const auto& c = *it->second;
+            auto& c = *it->second;
             pmad::SessionState st;
             st.reset(c.N_spin);
+
+            // Track touched word_spin rows so closed-loop backaction matches bench_19
+            // within each sequence without leaking across independent SCORE queries
+            std::unordered_map<int, std::vector<pmad::Quat>> saved_spin_rows;
 
             double nll = 0.0;
             int t1 = 0, t5 = 0;
@@ -181,13 +185,45 @@ int main(int argc, char** argv) {
                 }
                 if (higher == 0) t1++;
                 if (higher < 5) t5++;
+
+                // Closed-loop post-score spinor backaction (bench_19 Eq. Section IV-M4)
+                double lock_coh = std::max(0.0, std::min(1.0, 1.0 - (eff_uni / 0.015) * 0.5));
+                double eta_adapt = 0.03 * (1.0 - lock_coh);
+                if (eta_adapt > 1e-4) {
+                    if (saved_spin_rows.find(tgt) == saved_spin_rows.end()) {
+                        const pmad::Quat* src = &c.word_spin[static_cast<size_t>(tgt) * c.N_spin];
+                        saved_spin_rows[tgt].assign(src, src + c.N_spin);
+                    }
+                    pmad::Quat* tgt_q = &c.word_spin[static_cast<size_t>(tgt) * c.N_spin];
+                    for (int j = 0; j < c.N_spin; ++j) {
+                        tgt_q[j] = pmad::q_slerp_lin(tgt_q[j], st.composite_q[j], eta_adapt);
+                    }
+                }
+
+                // Online fast-basin transition recording across the scored window
+                uint32_t h_upd = static_cast<uint32_t>(st.hist[0]) * 2654435761u;
+                st.record_fast_basin(static_cast<int>(h_upd & (pmad::SessionState::FAST_BASINS - 1)), tgt);
+                int max_ord = std::min(5, static_cast<int>(t) + 1);
+                for (int ord = 2; ord <= max_ord; ++ord) {
+                    h_upd = (h_upd * 1315423911u) ^ (static_cast<uint32_t>(st.hist[ord - 1]) * 2246822519u + static_cast<uint32_t>(ord));
+                    if (ord >= 3) {
+                        st.record_fast_basin(static_cast<int>(h_upd & (pmad::SessionState::FAST_BASINS - 1)), tgt);
+                    }
+                }
             }
+
+            // Restore untouched baseline word_spin rows for next SCORE call
+            for (const auto& sr : saved_spin_rows) {
+                pmad::Quat* dst = &c.word_spin[static_cast<size_t>(sr.first) * c.N_spin];
+                std::copy(sr.second.begin(), sr.second.end(), dst);
+            }
+
             double eval_n = static_cast<double>(toks.size() - 1);
             std::cout << std::fixed << std::setprecision(2)
                       << "{\"status\":\"ok\",\"cmd\":\"SCORE\",\"ppl\":" << std::exp(nll / eval_n)
                       << ",\"top1_pct\":" << (100.0 * t1 / eval_n)
                       << ",\"top5_pct\":" << (100.0 * t5 / eval_n) << "}\n" << std::flush;
-        } else if (cmd == "PREDICT" || cmd == "BEAMS") {
+} else if (cmd == "PREDICT" || cmd == "BEAMS" || cmd == "LEAN_BEAMS") {
             int max_new = 32;
             double temp = 0.7;
             iss >> max_new >> temp;
@@ -443,7 +479,7 @@ int main(int argc, char** argv) {
                     
                     // LEAN_MASK: When running BEAMS for formal Lean 4 synthesis, mask out tokens
                     // that have zero support in formal Lean cartridges (personal / kimina)
-                    if (cmd == "BEAMS") {
+                    if (cmd == "LEAN_BEAMS") {
                         for (auto it_ps = pooled_scores.begin(); it_ps != pooled_scores.end(); ) {
                             int tid = it_ps->first;
                             bool in_lean_vocab = false;
@@ -561,7 +597,7 @@ int main(int argc, char** argv) {
 
             const std::vector<int>& generated = beams.empty() ? std::vector<int>{} : beams[0].tokens;
 
-            if (cmd == "BEAMS") {
+            if (cmd == "BEAMS" || cmd == "LEAN_BEAMS") {
                 std::cout << "{\"status\":\"ok\",\"cmd\":\"BEAMS\",\"beams\":[";
                 for (size_t b = 0; b < beams.size(); ++b) {
                     if (b > 0) std::cout << ",";
@@ -591,7 +627,78 @@ int main(int argc, char** argv) {
 
             }
 
-        } else if (cmd == "FUNCTOR_MAP") {
+        } else if (cmd == "SCORE_ENSEMBLE") {
+            std::vector<int> toks;
+            int id = 0;
+            while (iss >> id) toks.push_back(id);
+            if (cartridges.empty() || toks.size() < 2) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"need loaded cartridges and >= 2 tokens\"}\n" << std::flush;
+                continue;
+            }
+
+            std::unordered_map<std::string, pmad::SessionState> sessions;
+            std::unordered_map<std::string, double> cart_log_ev;
+            std::unordered_map<std::string, double> cart_w;
+            for (const auto& kv : cartridges) {
+                sessions[kv.first].reset(kv.second->N_spin);
+                cart_log_ev[kv.first] = 0.0;
+                cart_w[kv.first] = 1.0 / static_cast<double>(cartridges.size());
+            }
+
+            double nll = 0.0;
+            int t1 = 0, t5 = 0;
+            std::vector<int> c_ids;
+            std::vector<double> c_probs;
+            std::unordered_map<int, double> pooled_probs;
+
+            for (size_t t = 0; t + 1 < toks.size(); ++t) {
+                int tgt = toks[t + 1];
+                pooled_probs.clear();
+                double p_tgt_ens = 0.0;
+
+                for (const auto& kv : cartridges) {
+                    const auto& c = *kv.second;
+                    double wc = cart_w[kv.first];
+                    double eff_uni = 0.015;
+                    c.step_and_score(sessions[kv.first], toks[t], c_ids, c_probs, eff_uni);
+
+                    int clamped_tgt = std::max(0, std::min(c.V - 1, tgt));
+                    double p_c = eff_uni * c.p_uni[clamped_tgt];
+                    for (size_t k = 0; k < c_ids.size(); ++k) {
+                        int cid = c_ids[k];
+                        if (cid == clamped_tgt) p_c = c_probs[k];
+                        if (wc >= 1e-4) pooled_probs[cid] += wc * c_probs[k];
+                    }
+                    p_tgt_ens += wc * p_c;
+                    cart_log_ev[kv.first] += std::log(std::max(1e-9, p_c));
+                }
+
+                // Update Bayesian cartridge weights online as the question unfolds
+                double max_ev = -1e30;
+                for (const auto& kv : cart_log_ev) max_ev = std::max(max_ev, kv.second);
+                double sum_w = 0.0;
+                for (const auto& kv : cart_log_ev) {
+                    double w = std::exp(std::max(-30.0, kv.second - max_ev));
+                    cart_w[kv.first] = w;
+                    sum_w += w;
+                }
+                for (auto& kv : cart_w) kv.second /= std::max(1e-12, sum_w);
+
+                nll -= std::log(std::max(1e-12, p_tgt_ens));
+                int higher = 0;
+                for (const auto& pr : pooled_probs) {
+                    if (pr.first != tgt && pr.second > p_tgt_ens) higher++;
+                }
+                if (higher == 0) t1++;
+                if (higher < 5) t5++;
+            }
+
+            double eval_n = static_cast<double>(toks.size() - 1);
+            std::cout << std::fixed << std::setprecision(2)
+                      << "{\"status\":\"ok\",\"cmd\":\"SCORE_ENSEMBLE\",\"ppl\":" << std::exp(nll / eval_n)
+                      << ",\"top1_pct\":" << (100.0 * t1 / eval_n)
+                      << ",\"top5_pct\":" << (100.0 * t5 / eval_n) << "}\n" << std::flush;
+} else if (cmd == "FUNCTOR_MAP") {
             std::string target_name;
             iss >> target_name;
             auto it = cartridges.find(target_name);
@@ -615,7 +722,91 @@ int main(int argc, char** argv) {
                 std::cout << "]}";
             }
             std::cout << "]}\n" << std::flush;
-      }
+        } else if (cmd == "SCORE_CHOICES") {
+            int n_ch = 0;
+            iss >> n_ch;
+            std::vector<int> choice_ids(std::max(0, n_ch), -1);
+            for (int i = 0; i < n_ch; ++i) iss >> choice_ids[i];
+            std::string sep;
+            iss >> sep; // "|"
+            std::vector<int> prompt;
+            int id = 0;
+            while (iss >> id) prompt.push_back(id);
+            if (cartridges.empty() || prompt.empty()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"empty prompt\"}\n" << std::flush;
+                continue;
+            }
+
+            std::unordered_map<std::string, pmad::SessionState> sessions;
+            std::unordered_map<std::string, double> cart_log_ev;
+            for (const auto& kv : cartridges) {
+                sessions[kv.first].reset(kv.second->N_spin);
+                cart_log_ev[kv.first] = 0.0;
+            }
+
+            std::vector<int> c_ids;
+            std::vector<double> c_probs;
+            for (size_t p = 0; p + 1 < prompt.size(); ++p) {
+                int next_p = prompt[p + 1];
+                for (const auto& kv : cartridges) {
+                    const auto& cart = *kv.second;
+                    double eu = 0.015;
+                    cart.step_and_score(sessions[kv.first], prompt[p], c_ids, c_probs, eu);
+                    int clamped_next = std::max(0, std::min(cart.V - 1, next_p));
+                    double p_match = eu * cart.p_uni[clamped_next];
+                    for (size_t k = 0; k < c_ids.size(); ++k) {
+                        if (c_ids[k] == clamped_next) { p_match = c_probs[k]; break; }
+                    }
+                    cart_log_ev[kv.first] += std::log(std::max(1e-9, p_match));
+                }
+            }
+
+            double max_ev = -1e30;
+            for (const auto& kv : cart_log_ev) max_ev = std::max(max_ev, kv.second);
+            std::unordered_map<std::string, double> cart_weight;
+            double sum_w = 0.0;
+            for (const auto& kv : cart_log_ev) {
+                double w = std::exp(std::max(-30.0, kv.second - max_ev));
+                cart_weight[kv.first] = w;
+                sum_w += w;
+            }
+            for (auto& kv : cart_weight) kv.second /= std::max(1e-12, sum_w);
+
+            std::unordered_map<int, double> pooled_scores;
+            int last_tok = prompt.back();
+            for (const auto& kv : cartridges) {
+                const auto& cart = *kv.second;
+                double w_cart = cart_weight[kv.first];
+                if (w_cart < 1e-4) continue;
+                double eu = 0.015;
+                cart.step_and_score(sessions[kv.first], last_tok, c_ids, c_probs, eu);
+                for (int cid : choice_ids) {
+                    int clamped_c = std::max(0, std::min(cart.V - 1, cid));
+                    pooled_scores[cid] += w_cart * (eu * cart.p_uni[clamped_c]);
+                }
+                for (size_t k = 0; k < c_ids.size(); ++k) {
+                    int tok_id = c_ids[k];
+                    double signal = std::max(0.0, c_probs[k] - eu * cart.p_uni[tok_id]);
+                    if (signal > 0.0) pooled_scores[tok_id] += w_cart * signal;
+                }
+            }
+            pmad::apply_functorial_colimit_reweight(cartridges, cart_weight, sessions, last_tok, pooled_scores, 0.25);
+
+            std::cout << "{\"status\":\"ok\",\"scores\":[";
+            for (int i = 0; i < n_ch; ++i) {
+                if (i > 0) std::cout << ",";
+                auto it = pooled_scores.find(choice_ids[i]);
+                std::cout << std::scientific << std::setprecision(6) << (it != pooled_scores.end() ? it->second : 0.0);
+            }
+            std::cout << "],\"weights\":{";
+            bool first_w = true;
+            for (const auto& kv : cart_weight) {
+                if (!first_w) std::cout << ",";
+                first_w = false;
+                std::cout << "\"" << kv.first << "\":" << std::fixed << std::setprecision(3) << kv.second;
+            }
+            std::cout << "}}\n" << std::flush;
+}
 
  else {
             std::cout << "{\"status\":\"error\",\"msg\":\"unknown command: " << cmd << "\"}\n" << std::flush;

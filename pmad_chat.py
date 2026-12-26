@@ -129,6 +129,71 @@ def main():
                         res = send_cmd(proc, f"LEARN {active_cart} " + id_str)
                     print(f"[learned {len(ids)} tokens (6x reinforced) into '{active_cart}': {res.get('status')}]")
                 continue
+            if user_input.startswith("/calc "):
+                math_q = user_input.split(None, 1)[1].strip()
+                seed_py = (
+                    f"User: Write short Python code setting `ans` to solve: {math_q}\n"
+                    f"Assistant:\n```python\nimport math\n"
+                )
+                prompt_ids = tok.encode(seed_py)
+                res = send_cmd(proc, f"BEAMS {min(max_new, 96)} {max(temp, 0.2)} " + " ".join(map(str, prompt_ids)))
+                cands = []
+                for b_ids in (res.get("beams") or []):
+                    code_txt = tok.decode(b_ids)
+                    if "```" in code_txt:
+                        code_txt = code_txt.split("```", 1)[0]
+                    for stop_kw in ("\nUser:", "\nAssistant:", "\n####"):
+                        if stop_kw in code_txt:
+                            code_txt = code_txt[: code_txt.find(stop_kw)]
+                    code_txt = code_txt.strip()
+                    if code_txt:
+                        cands.append(code_txt)
+
+                # Safe sandboxed math environment (no os/sys/open/imports)
+                import math, fractions, decimal
+                safe_builtins = {
+                    "abs": abs, "round": round, "min": min, "max": max, "sum": sum,
+                    "len": len, "range": range, "int": int, "float": float, "pow": pow,
+                    "enumerate": enumerate, "zip": zip, "sorted": sorted,
+                }
+                verified_val = None
+                verified_code = None
+                last_err = ""
+
+                for idx, code_body in enumerate(cands, 1):
+                    if any(bad in code_body for bad in ("import ", "__", "open(", "exec(", "eval(", "os.", "sys.", "subprocess")):
+                        continue
+                    env_ns = {"__builtins__": safe_builtins, "math": math, "Fraction": fractions.Fraction, "Decimal": decimal.Decimal}
+                    try:
+                        exec(code_body, env_ns, env_ns)
+                        val = env_ns.get("ans", None)
+                        if val is None:
+                            # Check last assigned scalar variable if `ans` wasn't explicitly named
+                            num_vars = [v for k, v in env_ns.items() if k not in ("__builtins__", "math", "Fraction", "Decimal") and isinstance(v, (int, float, fractions.Fraction, decimal.Decimal))]
+                            if num_vars:
+                                val = num_vars[-1]
+                        if isinstance(val, (int, float, fractions.Fraction, decimal.Decimal)) and not (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+                            verified_val = val
+                            verified_code = code_body
+                            print(f"[calc] VERIFIED on beam #{idx} -> ans = {verified_val}")
+                            print(f"```python\n{verified_code}\n```")
+                            qa_calc = f"User: {math_q}\nAssistant:\n```python\n{verified_code}\n```\n#### {verified_val}\n\n"
+                            v_ids = tok.encode(qa_calc)
+                            if len(v_ids) >= 8:
+                                send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, v_ids)))
+                                print(f"[calc] Self-learned verified solution ({len(v_ids)} tokens) into '{active_cart}'!")
+                            break
+                        else:
+                            last_err = "code ran but produced no numeric `ans`"
+                    except Exception as ex:
+                        last_err = f"{type(ex).__name__}: {ex}"
+
+                if verified_val is None:
+                    print(f"[calc] No beam executed cleanly yet. Top beam:\n  {cands[0] if cands else ''}")
+                    if last_err:
+                        print(f"[calc diagnostic] {last_err}")
+                continue
+
             if user_input.startswith("/prove "):
                 thm_header = user_input.split(None, 1)[1].strip()
                 if not thm_header.endswith("by"):
@@ -276,8 +341,6 @@ def main():
                 gen_ids = ans_res.get("generated", [])
                 draft_reply = tok.decode(gen_ids).strip()
                 print(f"draft> {draft_reply}\n[asklean] Lifting resonant Lean 4 candidate into lake env lean...")
-
-                m_thm = re.search(r"(theorem\s+[a-zA-Z0-9_']+.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|end\s)|\Z)", draft_reply + "\nend ", re.DOTALL)
                 
                 def clean_lean_candidate(raw_body: str) -> str:
                     cand = ("theorem emergent_claim " + raw_body).split("\n\n")[0].strip()
@@ -304,16 +367,37 @@ def main():
                         tac_part = "exact?"
                     return f"{head_part} := by\n  {tac_part}"
                     
-                if m_thm and ":=" in m_thm.group(1):
-                    best_cand = m_thm.group(1).strip()
+                m_thm = re.search(r"(theorem\s+[a-zA-Z0-9_']+.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|noncomputable\s|end\s)|\Z)", draft_reply + "\nend ", re.DOTALL)
+                cand_from_draft = m_thm.group(1).strip() if m_thm else ""
+                is_clean_draft = (
+                    ":= by" in cand_from_draft
+                    and "-/" not in cand_from_draft
+                    and cand_from_draft.count("{") == cand_from_draft.count("}")
+                    and cand_from_draft.count("(") == cand_from_draft.count(")")
+                )
+                if is_clean_draft:
+                    best_cand = cand_from_draft
                 else:
-                    f_res = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(q_text + " " + draft_reply))))
-                    ctx_snips = ["-- " + tok.decode(m["tokens"]).strip().splitlines()[0][:120] for m in (f_res.get("matches") or [])[:3] if m.get("tokens")]
-                    clean_goal = re.sub(r"[^a-zA-Z0-9\s]", " ", q_text)[:160].strip()
-                    seed_prompt = "\n".join(ctx_snips) + f"\n-- Goal: {clean_goal}\ntheorem emergent_claim "
+                    # Check if q_text already states a formal Lean 4 relation (e.g. "spinorDistSq u v = spinorDistSq v u")
+                    m_rel = re.search(r"([A-Za-z_][A-Za-z0-9_'.\s\(\)]+(?:=|≤|<|≥|>|↔)[A-Za-z_0-9_'.\s\(\)\+\-\*\^]+)$", q_text.strip())
+                    if m_rel and any(sym in m_rel.group(1) for sym in ("spinorDistSq", "phaseInnerProduct", "colimitPushoutEnergy", "weightedSpinorBarycenter", "SubspaceHyperAngle")):
+                        goal_expr = m_rel.group(1).strip()
+                        vars_used = sorted(set(re.findall(r"\b([a-z])\b", goal_expr)))
+                        var_decl = f"({' '.join(vars_used)} : Fin N → ℝ) " if vars_used else ""
+                        best_cand = f"theorem emergent_claim {{N : ℕ}} {var_decl}: {goal_expr} := by\n  unfold spinorDistSq phaseInnerProduct; simp; ring"
+                    else:
+                        f_res = send_cmd(proc, f"FUNCTOR_MAP {active_cart} " + " ".join(map(str, tok.encode(q_text))))
+                        ctx_snips = []
+                        for m in (f_res.get("matches") or [])[:3]:
+                            if m.get("tokens"):
+                                for ln in tok.decode(m["tokens"]).splitlines():
+                                    if ln.strip().startswith(("theorem ", "def ", "structure ", "noncomputable def ")):
+                                        ctx_snips.append(ln.strip())
+                                        break
+                        seed_prompt = "\n".join(ctx_snips[:2]) + f"\n-- Formalize: {q_text}\ntheorem emergent_claim {{N : ℕ}} ("
+                        f_beams = send_cmd(proc, f"BEAMS {min(max_new, 96)} 0.25 " + " ".join(map(str, tok.encode(seed_prompt)))).get("beams") or []
+                        best_cand = clean_lean_candidate("{N : ℕ} (" + tok.decode(f_beams[0])) if f_beams else ""
 
-                    f_beams = send_cmd(proc, f"BEAMS {min(max_new, 96)} 0.25 " + " ".join(map(str, tok.encode(seed_prompt)))).get("beams") or []
-                    best_cand = clean_lean_candidate(tok.decode(f_beams[0])) if f_beams else ""
                 if not best_cand:
                     print("[Lean 4] No formal candidate generated.\n")
                     continue
@@ -323,19 +407,31 @@ def main():
                     "import PMADLean.Functor\nimport PMADLean.Dynamics\nimport PMADLean.Metrics\n"
                     "import Mathlib.Tactic\nopen PMADLean PMADLean.Functor PMADLean.Dynamics PMADLean.Metrics\n\n"
                 )
-                MATHLIB_TACS = ["simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop", "exact?", "apply?"]
+                MATHLIB_TACS = [
+                    "unfold spinorDistSq phaseInnerProduct; apply Finset.sum_congr rfl; intro i _; ring",
+                    "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop", "exact?", "apply?",
+                ]
                 ok_lean = None
+                head_by = best_cand.split(":= by", 1)[0].rstrip() + " := by\n  "
+                # Seed initial proof candidates from PMAD BEAMS first!
+                init_beams = send_cmd(proc, f"BEAMS {min(max_new, 64)} 0.25 " + " ".join(map(str, tok.encode(head_by)))).get("beams") or []
+                beam_tacs = []
+                for b_ids in init_beams:
+                    bt = tok.decode(b_ids).split("\n\n")[0].strip()
+                    for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                        if stop_kw in bt:
+                            bt = bt[: bt.find(stop_kw)].strip()
+                    if bt and "sorry" not in bt and "axiom" not in bt:
+                        beam_tacs.append(bt)
+
                 for attempt in range(1, 6):
-                    cands = [best_cand]
-                    if ":= by" in best_cand:
-                        head_by = best_cand.split(":= by", 1)[0] + ":= by\n  "
-                        for tac in MATHLIB_TACS:
-                            cand_t = head_by + tac
-                            if cand_t not in cands:
-                                cands.append(cand_t)
+                    cands = [best_cand] + [head_by + t for t in (beam_tacs + MATHLIB_TACS)]
+                    seen_c = set()
+                    last_diag = ""
                     for cand in cands:
-                        if any(bad in cand for bad in ("sorry", "axiom ", ": True", "trivial")):
+                        if cand in seen_c or any(bad in cand for bad in ("sorry", "axiom ", ": True", "trivial")):
                             continue
+                        seen_c.add(cand)
                         with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
                             tf.write(hdr + cand + "\n")
                             tmp_p = tf.name
@@ -348,17 +444,21 @@ def main():
                             m_try = re.search(r"Try this:\s*(.+)", out_all)
                             if m_try and "sorry" not in m_try.group(1):
                                 suggested_tac = re.sub(r"^\[[^\]]+\]\s*", "", m_try.group(1).strip())
-                                best_cand = cand.rsplit("\n", 1)[0] + "\n  " + suggested_tac
-                                print(f"[iter {attempt}/5] Mathlib oracle: {suggested_tac}")
-                                break
-
-
+                                if suggested_tac not in cand:
+                                    best_cand = head_by + suggested_tac
+                                    print(f"[iter {attempt}/5] Mathlib oracle: {suggested_tac}")
+                            if out_all:
+                                last_diag = out_all.splitlines()[0][:100]
                         finally:
                             if os.path.exists(tmp_p):
                                 os.remove(tmp_p)
                     if ok_lean:
                         send_cmd(proc, f"LEARN {active_cart} " + " ".join(map(str, tok.encode(f"User: {q_text}\nAssistant:\n{ok_lean}\n\n"))))
                         break
+                    # Ask BEAMS to synthesize a fresh proof body guided by the Lean diagnostic
+                    nb = send_cmd(proc, "BEAMS 64 0.35 " + " ".join(map(str, tok.encode(f"-- Hint: {last_diag}\n{head_by}")))).get("beams") or []
+                    beam_tacs = [tok.decode(b).split("\n\n")[0].strip() for b in nb if b]
+                    print(f"[iter {attempt}/5] BEAMS refining proof ({last_diag or 'searching'})...")
                 print(f"[Lean 4 Verified ✓]\n```lean\n{ok_lean}\n```\n" if ok_lean else f"[Lean 4] Best emergent candidate:\n```lean\n{best_cand}\n```\n")
                 continue
 

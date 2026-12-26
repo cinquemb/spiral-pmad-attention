@@ -508,7 +508,7 @@ struct PMADCartridge {
 
     void route_top2_experts(const std::vector<Quat>& ctx_q, int& e1, int& e2, double& pi1, double& pi2) const {
         int best1 = 0, best2 = 1;
-        double s1 = -1e30, s2 = -1e30;
+        double s1 = -1e30, s2 = -1e30, s_sum = 0.0;
         const double inv_Nspin = 1.0 / static_cast<double>(N_spin);
         for (int e = 0; e < N_EXP; ++e) {
             const Quat* eq = &expert_spin[e * N_spin];
@@ -519,11 +519,15 @@ struct PMADCartridge {
                 acc += std::abs(d);
             }
             double sc = acc * inv_Nspin;
+            s_sum += sc;
             if (sc > s1) { s2 = s1; best2 = best1; s1 = sc; best1 = e; }
             else if (sc > s2) { s2 = sc; best2 = e; }
         }
         e1 = best1; e2 = best2;
-        double w2 = std::exp(14.0 * (s2 - s1));
+        // Emergent expert-spectrum spread gating (replaces static beta_moe = 14.0)
+        double s_mean = s_sum / static_cast<double>(N_EXP);
+        double beta_moe = std::min(40.0, 0.70 / std::max(0.015, s1 - s_mean));
+        double w2 = std::exp(beta_moe * (s2 - s1));
         double inv_w = 1.0 / (1.0 + w2);
         pi1 = inv_w;
         pi2 = w2 * inv_w;
@@ -910,7 +914,7 @@ struct PMADCartridge {
             }
             cur_align = al_sum * inv_Nspin;
         }
-        const double eff_a_slow = (t >= 2 && cur_align < 0.45 && st.prev_align < 0.45) ? 0.75 : 0.98;
+
         st.prev_align = cur_align;
 
         // bench_14: Phase-winding LIFO stack push/pop
@@ -928,11 +932,27 @@ struct PMADCartridge {
             st.stack_depth--;
             st.phi_depth = std::max(0.0, st.phi_depth - d_theta_d);
         }
+        
+        // up to here ?
+
+        // 1. Emergent Kuramoto Order Parameter R_slow -> Adaptive Timescales (replaces static 0.85/0.98/0.35)
+        double r_w = 0.0, r_x = 0.0, r_y = 0.0, r_z = 0.0;
+        for (int j = 0; j < N_spin; ++j) {
+            r_w += st.slow_q[j].w;
+            r_x += st.slow_q[j].x;
+            r_y += st.slow_q[j].y;
+            r_z += st.slow_q[j].z;
+        }
+        double R_slow = std::sqrt(r_w * r_w + r_x * r_x + r_y * r_y + r_z * r_z) * inv_Nspin;
+        double drift_gate = (t >= 2 && cur_align < 0.45 && st.prev_align < 0.45) ? 0.78 : 1.0;
+        const double eff_a_slow = drift_gate * (0.80 + 0.192 * std::min(1.0, R_slow * (0.5 + 0.5 * cur_align)));
+        const double eff_a_fast = 0.12 + 0.08 * (1.0 - cur_align);
+        const double eff_mix_slow = 0.22 + 0.26 * std::min(1.0, R_slow);
 
         for (int j = 0; j < N_spin; ++j) {
-            st.fast_q[j] = q_slerp_lin(q_mul(uq[j], st.fast_q[j]), uq[j], 0.85);
+            st.fast_q[j] = q_slerp_lin(q_mul(uq[j], st.fast_q[j]), uq[j], 1.0 - eff_a_fast);
             st.slow_q[j] = q_slerp_lin(st.slow_q[j], q_mul(uq[j], st.slow_q[j]), 1.0 - eff_a_slow);
-            st.composite_q[j] = q_slerp_lin(st.fast_q[j], st.slow_q[j], 0.35);
+            st.composite_q[j] = q_slerp_lin(st.fast_q[j], st.slow_q[j], eff_mix_slow);
         }
 
         int e1 = 0, e2 = 1;
@@ -1114,6 +1134,7 @@ struct PMADCartridge {
             if (pc > best_c_prob) { best_c_prob = pc; best_next_c = c; }
         }
 
+        // 2. Coherence & Mass-Adaptive Mixture Gating (replaces static eff_ep=0.095, eff_quot=0.65, uni_floor=0.015)
         double out_tot = word_total_out[u];
         double base_conf = out_tot / (out_tot + 3.0);
         double ind_cap = 0.0;
@@ -1123,11 +1144,14 @@ struct PMADCartridge {
             ind_cap = 0.94 * (k_sh * k_sh) / (k_sh * k_sh + 8.0);
         }
         double ind_lock_discount = (best_prefix_len >= 3) ? (1.0 - 0.15 * max_lock_coh) : (1.0 - 0.65 * max_lock_coh);
-        double eff_ind  = (n_ind > 0) ? (ind_cap * std::min(1.0, max_ind_res) * ind_lock_discount) : 0.0;
-        double eff_ep   = (n_ep > 0)  ? (0.095 * (1.0 - eff_ind)) : 0.0;
-        double eff_lex  = ((0.76 + 0.18 * max_lock_coh) * base_conf) * (1.0 - eff_ep - eff_ind);
-        double eff_quot = (1.0 - eff_lex - eff_ep - eff_ind) * 0.65;
-        double uni_floor = (eff_ind > 0.35) ? 0.002 : 0.015;
+        double eff_ind   = (n_ind > 0) ? (ind_cap * std::min(1.0, max_ind_res) * ind_lock_discount) : 0.0;
+        double ep_gain   = (n_ep > 0) ? (0.16 * (ep_sum_w / (ep_sum_w + 3.5))) : 0.0;
+        double eff_ep    = ep_gain * (1.0 - eff_ind);
+        double eff_lex   = ((0.74 + 0.22 * max_lock_coh) * base_conf) * (1.0 - eff_ep - eff_ind);
+        double quot_gain = 0.45 + 0.40 * (best_c_prob / (best_c_prob + 0.12));
+        double eff_quot  = (1.0 - eff_lex - eff_ep - eff_ind) * quot_gain;
+        double lock_tot  = std::min(1.0, max_lock_coh + eff_ind);
+        double uni_floor = 0.015 * (1.0 - 0.85 * lock_tot) + 0.002 * lock_tot;
         double eff_uni   = std::max(uni_floor, 1.0 - eff_lex - eff_quot - eff_ep - eff_ind);
         out_uni_scale = eff_uni;
 
@@ -1135,6 +1159,14 @@ struct PMADCartridge {
         out_cand_probs.clear();
         double sum_raw_bg = 0.0;
         std::array<bool, MAX_EXTRA> extra_matched{};
+
+        // 3. RG Vocabulary-Scale & Coherence Inverse Temperatures (replaces static 1.85 / 1.00 / 0.95 / 0.85)
+        double rg_v_scale = std::sqrt(std::log(static_cast<double>(std::max(32, V))) / std::log(32768.0));
+        double coh_sharp  = 1.0 + 0.18 * (R_slow - 0.5);
+        const double beta_ctx     = 1.85 * rg_v_scale * coh_sharp;
+        const double beta_sb      = 1.00 * rg_v_scale;
+        const double beta_moe_sb  = 0.95 * rg_v_scale * (0.85 + 0.30 * pi1);
+        const double beta_skip_sb = 0.85 * rg_v_scale;
 
         auto score_candidate = [&](int v, double base_w) {
             const Quat* vq = &word_spin[static_cast<size_t>(v) * N_spin];
@@ -1153,10 +1185,11 @@ struct PMADCartridge {
                                          st.pred_skip_sb_q[j].y * vq[j].y + st.pred_skip_sb_q[j].z * vq[j].z);
                 }
             }
-            return base_w * std::exp(1.85 * (res_sum * inv_Nspin) +
-                                     ((t >= 2) ? (1.00 * sb_sum * inv_Nspin + 0.95 * moe_sum * inv_Nspin) : 0.0) +
-                                     ((t >= 12) ? (0.85 * skip_sum * inv_Nspin) : 0.0));
+            return base_w * std::exp(beta_ctx * (res_sum * inv_Nspin) +
+                                     ((t >= 2) ? (beta_sb * sb_sum * inv_Nspin + beta_moe_sb * moe_sum * inv_Nspin) : 0.0) +
+                                     ((t >= 12) ? (beta_skip_sb * skip_sum * inv_Nspin) : 0.0));
         };
+
 
         uint8_t active_exp_bit = static_cast<uint8_t>(1u << e1);
         uint32_t u_beg = adj_row_ptr[u];
@@ -1166,7 +1199,7 @@ struct PMADCartridge {
             double w = adj_weight[idx];
             // bench_12: State-routed generator affinity boost when active MoE expert matches edge mask
             if (idx < exp_edge_mask.size() && (exp_edge_mask[idx] & active_exp_bit)) {
-                w *= 1.35;
+                w *= (.1 * pi1);
             }
             auto it_on = online_bigrams.find((static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(v));
             if (it_on != online_bigrams.end()) w += it_on->second;

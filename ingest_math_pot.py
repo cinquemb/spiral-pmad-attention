@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """
 ingest_math_pot.py
-Extracts typed-slot delexicalized (CUR_i, PCT_i, VAL_i) Program-of-Thought Python episodes
-from `TIGER-Lab/MathInstruct`, `openai/gsm8k` (train), and `ChilleD/SVAMP` into a
-TemporaryDirectory (auto-cleaned on exit) with `# Q: <delex_question>` embedded so
-FUNCTOR_MAP retrieves by both SU(2)^32 spinor resonance and question content alignment.
+Unified Program-of-Thought math ingestion into a .pmad cartridge:
+  1. Whole-program typed-slot (CUR_i, PCT_i, VAL_i) + OP_INC/OP_DEC episodes from
+     `TIGER-Lab/MathInstruct`, `openai/gsm8k`, and `ChilleD/SVAMP`.
+  2. Sentence-by-sentence compositional state transitions (HAS_PREV, SCUR_i, SPCT_i, SVAL_i)
+     with OP_INC/OP_DEC polarity cues from `openai/gsm8k`.
 """
 
 import argparse
@@ -23,6 +24,15 @@ WORD_NUMS = {
     "half": "0.5", "quarter": "0.25",
 }
 
+INC_CUES = re.compile(
+    r"\b(more than|in total|altogether|combined|plus|add|added|more|per|each|every|times|multipl\w*|increas\w*|earn\w*|sell\w*|sold|makes?|buy\w*|bought|puts?|gain\w*|both)\b",
+    re.IGNORECASE,
+)
+DEC_CUES = re.compile(
+    r"\b(less than|fewer than|minus|subtract\w*|eat\w*|ate|use\w*|used|spend\w*|spent|left|remain\w*|split\w*|divid\w*|los[et]\w*|lost|gave|give\w*|shar\w*|off|discount\w*|reduc\w*|decreas\w*)\b",
+    re.IGNORECASE,
+)
+
 TOKEN_PAT = re.compile(
     r"(?P<cur>\$\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
     r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
@@ -35,8 +45,17 @@ STOP_FILLER = {
     "at", "by", "from", "as", "if", "then", "so", "who", "what", "when", "where", "which", "decides", "try",
 }
 
+def add_polarity_tags(text: str, extra_prefix: str = "") -> str:
+    tags: list[str] = list()
+    if extra_prefix:
+        tags.append(extra_prefix)
+    if INC_CUES.search(text):
+        tags.append("OP_INC")
+    if DEC_CUES.search(text):
+        tags.append("OP_DEC")
+    return ((" ".join(tags) + " ") if tags else "") + text
 
-def delexicalize_typed(q: str) -> tuple[str, dict[str, str]]:
+def delexicalize_typed(q: str, prefix_char: str = "") -> tuple[str, dict[str, str]]:
     def repl_word(m):
         w = m.group(0).lower()
         return WORD_NUMS.get(w, m.group(0))
@@ -49,13 +68,13 @@ def delexicalize_typed(q: str) -> tuple[str, dict[str, str]]:
         nonlocal c_idx, p_idx, v_idx
         if m.group("cur"):
             raw = m.group("cur").replace("$", "").replace(",", "").strip()
-            name = f"CUR_{c_idx}"
+            name = f"{prefix_char}CUR_{c_idx}"
             c_idx += 1
             slot_vals[name] = raw
             return name
         if m.group("pct"):
             raw = m.group("pct").replace("%", "").replace(",", "").strip()
-            name = f"PCT_{p_idx}"
+            name = f"{prefix_char}PCT_{p_idx}"
             p_idx += 1
             try:
                 slot_vals[name] = str(float(raw) / 100.0)
@@ -63,25 +82,23 @@ def delexicalize_typed(q: str) -> tuple[str, dict[str, str]]:
                 slot_vals[name] = raw
             return name
         raw = m.group("num").replace(",", "").strip()
-        name = f"VAL_{v_idx}"
+        name = f"{prefix_char}VAL_{v_idx}"
         v_idx += 1
         slot_vals[name] = raw
         return name
 
     q_delex = TOKEN_PAT.sub(repl_tok, q_norm)
     return re.sub(r"\s+", " ", q_delex).strip(), slot_vals
-    
+
 def extract_operator_cue(q_delex: str) -> str:
-    # 1. Final question sentence (defines target quantity: total, left, profit, each, etc.)
     sents = [s.strip() for s in re.split(r"[.?!]+", q_delex) if s.strip()]
     final_q = sents[-1] if sents else q_delex
     final_words = [w for w in re.findall(r"[A-Za-z0-9_]+", final_q) if w.lower() not in STOP_FILLER]
 
-    # 2. Local 3-word relational window around every typed slot (CUR_i, PCT_i, VAL_i)
     toks = re.findall(r"[A-Za-z0-9_]+", q_delex)
     slot_windows: list[str] = list()
     for i, tk in enumerate(toks):
-        if tk.startswith(("CUR_", "PCT_", "VAL_")):
+        if tk.startswith(("CUR_", "PCT_", "VAL_", "OP_")):
             left_w = [w for w in toks[max(0, i - 3) : i] if w.lower() not in STOP_FILLER and not w.startswith(("CUR_", "PCT_", "VAL_"))][-2:]
             right_w = [w for w in toks[i + 1 : min(len(toks), i + 4)] if w.lower() not in STOP_FILLER and not w.startswith(("CUR_", "PCT_", "VAL_"))][:2]
             slot_windows.extend(left_w + [tk] + right_w)
@@ -89,8 +106,7 @@ def extract_operator_cue(q_delex: str) -> str:
     cue = " ".join(slot_windows + final_words).strip()
     return cue if cue else q_delex
 
-
-def bind_code_to_typed_slots(code: str, slot_vals: dict[str, str]) -> str:
+def bind_code_to_typed_slots(code: str, slot_vals: dict[str, str], pct_prefix: str = "PCT_") -> str:
     num_to_slot: dict[str, str] = dict()
     for slot, raw_v in slot_vals.items():
         try:
@@ -98,7 +114,7 @@ def bind_code_to_typed_slots(code: str, slot_vals: dict[str, str]) -> str:
             k1 = f"{fv:.6f}"
             if k1 not in num_to_slot:
                 num_to_slot[k1] = slot
-            if slot.startswith("PCT_"):
+            if slot.startswith(pct_prefix):
                 k_pct100 = f"{fv * 100.0:.6f}"
                 if k_pct100 not in num_to_slot:
                     num_to_slot[k_pct100] = slot
@@ -114,12 +130,12 @@ def bind_code_to_typed_slots(code: str, slot_vals: dict[str, str]) -> str:
         return num_to_slot.get(k, s)
 
     bound = re.sub(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])", repl_num, code)
-    bound = re.sub(r"\b(PCT_\d+)\s*/\s*100(?:\.0+)?\b", r"\1", bound)
-    bound = re.sub(r"\b(PCT_\d+)\s*\*\s*0\.01\b", r"\1", bound)
+    bound = re.sub(rf"\b({pct_prefix}\d+)\s*/\s*100(?:\.0+)?\b", r"\1", bound)
+    bound = re.sub(rf"\b({pct_prefix}\d+)\s*\*\s*0\.01\b", r"\1", bound)
     return bound
 
-def extract_pot_episodes(ds, max_items: int) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = list()
+def extract_pot_episodes(ds, max_items: int) -> list[tuple[str, str, str]]:
+    pairs: list[tuple[str, str, str]] = list()
     for row in ds:
         if len(pairs) >= max_items:
             break
@@ -157,18 +173,21 @@ def extract_pot_episodes(ds, max_items: int) -> list[tuple[str, str]]:
         if "ans =" not in clean_code or not (12 <= len(clean_code) <= 650):
             continue
 
-        q_delex, slot_vals = delexicalize_typed(q)
+        q_delex, slot_vals = delexicalize_typed(q, prefix_char="")
         if not slot_vals:
             continue
-        code_delex = bind_code_to_typed_slots(clean_code, slot_vals)
+        code_delex = bind_code_to_typed_slots(clean_code, slot_vals, pct_prefix="PCT_")
         if any(tag in code_delex for tag in ("VAL_", "CUR_", "PCT_")):
-            pairs.append((q_delex, code_delex))
+            q_tagged = add_polarity_tags(q_delex)
+            pairs.append((extract_operator_cue(q_tagged), q_tagged, code_delex))
     return pairs
 
-def extract_gsm8k_train_traces(ds, max_items: int) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = list()
+def extract_gsm8k_whole_and_steps(ds, max_items: int) -> tuple[list[tuple[str, str, str]], list[tuple[str, str, str]]]:
+    whole_pairs: list[tuple[str, str, str]] = list()
+    step_pairs: list[tuple[str, str, str]] = list()
+
     for row in ds:
-        if len(pairs) >= max_items:
+        if len(whole_pairs) >= max_items:
             break
         q = (row.get("question") or "").strip()
         ans_txt = (row.get("answer") or "").strip()
@@ -176,52 +195,92 @@ def extract_gsm8k_train_traces(ds, max_items: int) -> list[tuple[str, str]]:
         if not q or not eqs or len(q) > 450:
             continue
 
-        q_delex, slot_vals = delexicalize_typed(q)
-        if not slot_vals:
-            continue
+        # 1. Whole-program typed-slot episode
+        q_delex, slot_vals = delexicalize_typed(q, prefix_char="")
+        if slot_vals:
+            num_to_var: dict[str, str] = dict()
+            for slot, raw_v in slot_vals.items():
+                try:
+                    fv = float(raw_v)
+                    num_to_var[f"{fv:.6f}"] = slot
+                    if slot.startswith("PCT_"):
+                        num_to_var[f"{fv * 100.0:.6f}"] = slot
+                except ValueError:
+                    pass
 
-        num_to_var: dict[str, str] = dict()
-        for slot, raw_v in slot_vals.items():
-            try:
-                fv = float(raw_v)
-                num_to_var[f"{fv:.6f}"] = slot
-                if slot.startswith("PCT_"):
-                    num_to_var[f"{fv * 100.0:.6f}"] = slot
-            except ValueError:
-                pass
+            code_lines: list[str] = list()
+            ok_trace = True
+            for idx, (expr, rhs_val) in enumerate(eqs):
+                expr_c = expr.strip()
+                if not re.fullmatch(r"[0-9\.\+\-\*\/\(\)\s]+", expr_c):
+                    ok_trace = False
+                    break
+                bound_expr = re.sub(
+                    r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])",
+                    lambda m: num_to_var.get(f"{float(m.group(0)):.6f}", m.group(0)),
+                    expr_c,
+                )
+                bound_expr = re.sub(r"\b(PCT_\d+)\s*/\s*100(?:\.0+)?\b", r"\1", bound_expr)
+                bound_expr = re.sub(r"\b(PCT_\d+)\s*\*\s*0\.01\b", r"\1", bound_expr)
+                var_name = "ans" if idx == len(eqs) - 1 else f"step_{idx + 1}"
+                code_lines.append(f"{var_name} = {bound_expr}")
+                try:
+                    num_to_var[f"{float(rhs_val.strip()):.6f}"] = var_name
+                except ValueError:
+                    pass
 
-        code_lines: list[str] = list()
-        ok_trace = True
-        for idx, (expr, rhs_val) in enumerate(eqs):
+            if ok_trace and code_lines and any(any(t in ln for t in ("VAL_", "CUR_", "PCT_")) for ln in code_lines):
+                q_tagged = add_polarity_tags(q_delex)
+                whole_pairs.append((extract_operator_cue(q_tagged), q_tagged, "\n".join(code_lines)))
+
+        # 2. Sentence-by-sentence compositional step episodes (HAS_PREV + SVAL_i/SCUR_i/SPCT_i)
+        sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", q) if s.strip()]
+        prev_val: float | None = None
+        sent_idx = 0
+        for expr, rhs_str in eqs:
             expr_c = expr.strip()
             if not re.fullmatch(r"[0-9\.\+\-\*\/\(\)\s]+", expr_c):
-                ok_trace = False
+                break
+            try:
+                rhs_val = float(rhs_str.strip())
+            except ValueError:
                 break
 
-            def repl_step_num(m):
-                num_s = m.group(0)
+            cur_sent = sents[min(sent_idx, len(sents) - 1)]
+            if sent_idx + 1 < len(sents):
+                sent_idx += 1
+
+            s_delex, s_slots = delexicalize_typed(cur_sent, prefix_char="S")
+            s_tagged = add_polarity_tags(s_delex, extra_prefix=("HAS_PREV" if prev_val is not None else ""))
+
+            step_map: dict[str, str] = dict()
+            if prev_val is not None:
+                step_map[f"{prev_val:.6f}"] = "PREV"
+            for sl, rv in s_slots.items():
                 try:
-                    k = f"{float(num_s):.6f}"
+                    fv = float(rv)
+                    step_map[f"{fv:.6f}"] = sl
+                    if sl.startswith("SPCT_"):
+                        step_map[f"{fv * 100.0:.6f}"] = sl
                 except ValueError:
-                    return num_s
-                return num_to_var.get(k, num_s)
+                    pass
 
-            bound_expr = re.sub(r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])", repl_step_num, expr_c)
-            bound_expr = re.sub(r"\b(PCT_\d+)\s*/\s*100(?:\.0+)?\b", r"\1", bound_expr)
-            bound_expr = re.sub(r"\b(PCT_\d+)\s*\*\s*0\.01\b", r"\1", bound_expr)
-            var_name = "ans" if idx == len(eqs) - 1 else f"step_{idx + 1}"
-            code_lines.append(f"{var_name} = {bound_expr}")
-            try:
-                num_to_var[f"{float(rhs_val.strip()):.6f}"] = var_name
-            except ValueError:
-                pass
+            bound_step = re.sub(
+                r"(?<![A-Za-z0-9_])\d+(?:\.\d+)?(?![A-Za-z0-9_])",
+                lambda m: step_map.get(f"{float(m.group(0)):.6f}", m.group(0)),
+                expr_c,
+            )
+            bound_step = re.sub(r"\b(SPCT_\d+)\s*/\s*100(?:\.0+)?\b", r"\1", bound_step)
+            bound_step = re.sub(r"\b(SPCT_\d+)\s*\*\s*0\.01\b", r"\1", bound_step)
 
-        if ok_trace and code_lines and any(any(t in ln for t in ("VAL_", "CUR_", "PCT_")) for ln in code_lines):
-            pairs.append((q_delex, "\n".join(code_lines)))
-    return pairs
+            if any(tok in bound_step for tok in ("PREV", "SVAL_", "SCUR_", "SPCT_")):
+                step_pairs.append((s_tagged, s_tagged, f"cur = {bound_step}"))
+            prev_val = rhs_val
 
-def extract_svamp_episodes(ds) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = list()
+    return whole_pairs, step_pairs
+
+def extract_svamp_episodes(ds) -> list[tuple[str, str, str]]:
+    pairs: list[tuple[str, str, str]] = list()
     for row in ds:
         body = (row.get("Body") or "").strip()
         q_part = (row.get("Question") or "").strip()
@@ -229,27 +288,29 @@ def extract_svamp_episodes(ds) -> list[tuple[str, str]]:
         if not body or not q_part or not eq:
             continue
         q = f"{body} {q_part}".strip()
-        q_delex, slot_vals = delexicalize_typed(q)
+        q_delex, slot_vals = delexicalize_typed(q, prefix_char="")
         if not slot_vals:
             continue
-        bound_eq = bind_code_to_typed_slots(f"ans = {eq}", slot_vals)
+        bound_eq = bind_code_to_typed_slots(f"ans = {eq}", slot_vals, pct_prefix="PCT_")
         if any(t in bound_eq for t in ("VAL_", "CUR_", "PCT_")):
-            pairs.append((q_delex, bound_eq))
+            q_tagged = add_polarity_tags(q_delex)
+            pairs.append((extract_operator_cue(q_tagged), q_tagged, bound_eq))
     return pairs
 
 def main():
-    p = argparse.ArgumentParser(description="Ingest typed-slot (CUR_i, PCT_i, VAL_i) Python PoT episodes")
+    p = argparse.ArgumentParser(description="Unified typed-slot + sentence-step PoT math ingestion")
     p.add_argument("--daemon", default="./pmad_daemon")
-    p.add_argument("--cart", default="cartridges/pmad_semantic_v152064.pmad")
+    p.add_argument("--cart", default="cartridges/pmad_philosophy_sem_v152064.pmad")
     p.add_argument("--out", default="cartridges/pmad_gsm8k_delex_v152064.pmad")
     p.add_argument("--tokenizer", default="Qwen/Qwen2.5-1.5B")
     p.add_argument("--vocab-cap", type=int, default=152064)
     p.add_argument("--max-pot", type=int, default=100000)
     p.add_argument("--max-gsm", type=int, default=10000)
+    p.add_argument("--max-steps", type=int, default=0)
     args = p.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
-    episodes: list[tuple[str, str]] = list()
+    episodes: list[tuple[str, str, str]] = list()
 
     with tempfile.TemporaryDirectory(prefix="pmad_pot_") as tmp_dir:
         try:
@@ -262,9 +323,12 @@ def main():
 
         try:
             ds_gsm = load_dataset("openai/gsm8k", "main", split="train", cache_dir=tmp_dir)
-            gsm_pairs = extract_gsm8k_train_traces(ds_gsm, args.max_gsm)
-            print(f"[dataset] openai/gsm8k (train): extracted {len(gsm_pairs)} typed-slot equation traces")
-            episodes.extend(gsm_pairs)
+            whole_gsm, step_gsm = extract_gsm8k_whole_and_steps(ds_gsm, args.max_gsm)
+            print(f"[dataset] openai/gsm8k (train): extracted {len(whole_gsm)} whole-program + {len(step_gsm)} sentence-step episodes")
+            episodes.extend(whole_gsm)
+            if args.max_steps > 0:
+               episodes.extend(step_gsm[: args.max_steps])
+
         except Exception as e:
             print(f"[skip] openai/gsm8k: {type(e).__name__}: {str(e)[:100]}")
 
@@ -277,16 +341,14 @@ def main():
             print(f"[skip] ChilleD/SVAMP: {type(e).__name__}: {str(e)[:100]}")
 
     if not episodes:
-        print("No typed-slot episodes extracted.")
+        print("No episodes extracted.")
         return
 
-    print(f"\nTotal typed-slot math episodes to ingest: {len(episodes)}")
+    print(f"\nTotal unified math episodes to ingest: {len(episodes)}")
     proc = subprocess.Popen(
         [args.daemon, f"target:{args.cart}"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
     )
-
-
     ready_line = proc.stdout.readline().strip()
     print("Daemon:", ready_line)
     if '"loaded":0' in ready_line:
@@ -299,13 +361,12 @@ def main():
         print("Cleared prior episodes:", proc.stdout.readline().strip())
 
     learned = 0
-    for idx, (q_delex, py_code) in enumerate(episodes, 1):
-        q_clean = q_delex.replace(":", " ")
-        q_cue = extract_operator_cue(q_clean).replace(":", " ")
-        py_code_with_q = f"# Q: {q_clean}\n{py_code}"
+    for idx, (q_cue, q_full, py_code) in enumerate(episodes, 1):
+        cue_clean = q_cue.replace(":", " ")
+        full_clean = q_full.replace(":", " ")
         ep = (
-            f"User: {q_cue}\n"
-            f"Assistant:\n```python\n{py_code_with_q}\n```\n\n"
+            f"User: {cue_clean}\n"
+            f"Assistant:\n```python\n# Q: {full_clean}\n{py_code}\n```\n\n"
         )
         ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]
         if 8 <= len(ids) <= 8192:
@@ -313,7 +374,7 @@ def main():
             proc.stdin.flush()
             proc.stdout.readline()
             learned += 1
-        if idx % 1000 == 0:
+        if idx % 2500 == 0:
             print(f"  Ingested {idx}/{len(episodes)} episodes ({learned} stored)...")
 
     proc.stdin.write(f"SAVE target {args.out}\n")

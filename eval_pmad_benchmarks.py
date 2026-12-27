@@ -324,17 +324,35 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
         "hundred": "100", "twice": "2", "double": "2", "triple": "3",
         "half": "0.5", "quarter": "0.25",
     }
+    inc_cues = re.compile(
+        r"\b(more than|in total|altogether|combined|plus|add|added|more|per|each|every|times|multipl\w*|increas\w*|earn\w*|sell\w*|sold|makes?|buy\w*|bought|puts?|gain\w*|both)\b",
+        re.IGNORECASE,
+    )
+    dec_cues = re.compile(
+        r"\b(less than|fewer than|minus|subtract\w*|eat\w*|ate|use\w*|used|spend\w*|spent|left|remain\w*|split\w*|divid\w*|los[et]\w*|lost|gave|give\w*|shar\w*|off|discount\w*|reduc\w*|decreas\w*)\b",
+        re.IGNORECASE,
+    )
     tok_pat = re.compile(
         r"(?P<cur>\$\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
         r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
         r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
     )
-    stop_words = {"the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were", "how", "many", "much", "does", "do", "did", "if", "has", "have", "had", "that", "this", "it", "he", "she", "they", "his", "her", "their"}
+    stop_words = {"the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were", "how", "many", "much", "does", "do", "did", "if", "has", "have", "had", "that", "this", "it", "he", "she", "they", "his", "her", "their", "has_prev", "op_inc", "op_dec"}
 
     def content_words(txt: str) -> set[str]:
-        return {w for w in re.findall(r"[a-z]{3,}", txt.lower()) if w not in stop_words and not w.startswith(("val", "cur", "pct"))}
+        return {w for w in re.findall(r"[a-z]{3,}", txt.lower()) if w not in stop_words and not w.startswith(("val", "cur", "pct", "sval", "scur", "spct"))}
 
-    def delex_typed(q_raw: str) -> tuple[str, dict[str, float]]:
+    def add_pol(txt: str, extra: str = "") -> str:
+        tgs = list()
+        if extra:
+            tgs.append(extra)
+        if inc_cues.search(txt):
+            tgs.append("OP_INC")
+        if dec_cues.search(txt):
+            tgs.append("OP_DEC")
+        return ((" ".join(tgs) + " ") if tgs else "") + txt
+
+    def delex_typed(q_raw: str, pref: str = "") -> tuple[str, dict[str, float]]:
         q_n = re.sub(r"\b(" + "|".join(word_nums.keys()) + r")\b", lambda m: word_nums[m.group(0).lower()], q_raw, flags=re.IGNORECASE)
         slots: dict[str, float] = dict()
         c_i = p_i = v_i = 0
@@ -342,16 +360,16 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
             nonlocal c_i, p_i, v_i
             if m.group("cur"):
                 val = float(m.group("cur").replace("$", "").replace(",", "").strip())
-                nm = f"CUR_{c_i}"; c_i += 1
+                nm = f"{pref}CUR_{c_i}"; c_i += 1
                 slots[nm] = int(val) if val.is_integer() else val
                 return nm
             if m.group("pct"):
                 val = float(m.group("pct").replace("%", "").replace(",", "").strip()) / 100.0
-                nm = f"PCT_{p_i}"; p_i += 1
+                nm = f"{pref}PCT_{p_i}"; p_i += 1
                 slots[nm] = val
                 return nm
             val = float(m.group("num").replace(",", "").strip())
-            nm = f"VAL_{v_i}"; v_i += 1
+            nm = f"{pref}VAL_{v_i}"; v_i += 1
             slots[nm] = int(val) if val.is_integer() else val
             return nm
         q_d = tok_pat.sub(repl_t, q_n)
@@ -363,6 +381,9 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
         "enumerate": enumerate, "zip": zip, "sorted": sorted,
     }
 
+    def fmt_num(val_f: float) -> str:
+        return str(int(round(val_f))) if abs(val_f - round(val_f)) < 1e-6 else f"{val_f:.4f}".rstrip("0").rstrip(".")
+
     correct = 0
     latencies = list()
     for idx, row in enumerate(subset):
@@ -370,85 +391,171 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
         gold_m = re.search(r"####\s*([-0-9,\.]+)", row["answer"])
         gold_num = gold_m.group(1).replace(",", "").strip() if gold_m else ""
 
-        q_delex, q_slots = delex_typed(q)
-        q_cue = extract_operator_cue(q_delex)
-        q_slot_set = set(q_slots.keys())
-        q_cwords = content_words(q_delex)
-        ids = [min(i, vocab_cap - 1) for i in tok.encode(q_cue, add_special_tokens=False)]
         t0 = time.perf_counter()
-        res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, ids)))
 
-        votes: Counter = Counter()
-        best_code_for_ans: dict[str, tuple[float, str]] = dict()
-        valid_cands: list[tuple[float, str, str, float]] = list()
-        raw_top = ""
+        # --- Pass A: Sentence-by-sentence compositional state chaining ---
+        sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", q) if s.strip()]
+        cur_val: float | None = None
+        chain_steps: list[str] = list()
+        chain_complete = True
+        slots_consumed = 0
+        _, total_q_slots = delex_typed(q, pref="")
 
-        for rank_i, m_ep in enumerate(res.get("matches") or list()):
-            ep_toks = m_ep.get("tokens") or list()
-            if not ep_toks:
+        for s_raw in sents:
+            s_delex, s_slots = delex_typed(s_raw, pref="S")
+            # Skip sentences that introduce no numeric operands (prevents hallucinated trailing ops on `?` sentences)
+            if not s_slots:
                 continue
-            ep_txt = tok.decode(ep_toks, skip_special_tokens=True)
-         
-            ep_lines = [ln for ln in ep_txt.strip().splitlines() if ln.strip() and not ln.strip().startswith("```")]
-            if len(ep_lines) < 2:
-                continue
-            train_q_line = ep_lines[0].strip()
-            code_txt = "\n".join(ep_lines[1:]).strip()
-
-            if not raw_top and code_txt:
-                raw_top = " ; ".join(code_txt.splitlines())[:70]
-            if not code_txt or any(bad in code_txt for bad in ("import ", "__", "open(", "exec(", "eval(", "os.", "sys.", "subprocess")):
+            s_cue = add_pol(s_delex, extra=("HAS_PREV" if cur_val is not None else ""))
+            if cur_val is None and len(s_slots) == 1:
+                _, only_v = next(iter(s_slots.items()))
+                cur_val = float(only_v)
+                slots_consumed += 1
+                chain_steps.append(f"cur={only_v}")
                 continue
 
-            used_slots = set(re.findall(r"\b(?:VAL|CUR|PCT)_\d+\b", code_txt))
-            if used_slots != q_slot_set:
-                continue
+            req_s = set(s_slots.keys())
+            if cur_val is not None:
+                req_s.add("PREV")
 
-            code_no_slots = re.sub(r"\b(?:VAL|CUR|PCT|step)_\d+\b", "", code_txt)
-            stray_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", code_no_slots)]
-            if any(n not in (0, 0.5, 1, 2, 3, 4, 5, 6, 7, 10, 12, 24, 30, 60, 100, 365) for n in stray_nums):
-                continue
+            s_cw = content_words(s_cue)
+            s_ids = [min(i, vocab_cap - 1) for i in tok.encode(s_cue, add_special_tokens=False)]
+            s_res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, s_ids)))
 
-            env_ns = {"__builtins__": safe_builtins, "math": math, "Fraction": fractions.Fraction, "Decimal": decimal.Decimal}
-            env_ns.update(q_slots)
+            st_votes: Counter = Counter()
+            best_st_line: dict[float, tuple[float, str]] = dict()
+            for m_ep in (s_res.get("matches") or list()):
+                ep_toks = m_ep.get("tokens") or list()
+                if not ep_toks:
+                    continue
+                ep_lns = [ln.strip() for ln in tok.decode(ep_toks, skip_special_tokens=True).splitlines() if ln.strip() and not ln.strip().startswith("```")]
+                if len(ep_lns) < 2:
+                    continue
+                tr_q, py_ln = ep_lns, ep_lns[1]
+                if not py_ln.startswith("cur ="):
+                    continue
+                used_s = set(re.findall(r"\b(?:PREV|SVAL_\d+|SCUR_\d+|SPCT_\d+)\b", py_ln))
+                if used_s != req_s:
+                    continue
 
-            try:
-                exec(code_txt, env_ns, env_ns)
-                val = env_ns.get("ans", None)
-                if isinstance(val, (int, float, fractions.Fraction, decimal.Decimal)) and not (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
-                    val_f = float(val)
-                    if val_f < 0:
-                        continue
-                    cand_num = str(int(round(val_f))) if abs(val_f - round(val_f)) < 1e-6 else f"{val_f:.4f}".rstrip("0").rstrip(".")
+                is_dec_only = ("OP_DEC" in s_cue and "OP_INC" not in s_cue)
+                is_inc_only = ("OP_INC" in s_cue and "OP_DEC" not in s_cue)
+                if (is_dec_only and ("+" in py_ln or "*" in py_ln)) or (is_inc_only and ("-" in py_ln or "/" in py_ln)):
+                    pol_m = 0.20
+                else:
+                    pol_m = 1.5
 
-                    tr_cwords = content_words(train_q_line)
-                    union_sz = len(q_cwords | tr_cwords)
-                    jacc = (len(q_cwords & tr_cwords) / union_sz) if union_sz > 0 else 0.0
-                    valid_cands.append((jacc, code_txt, cand_num, jacc))
-            except Exception:
-                continue
+                env_ns = {"__builtins__": safe_builtins, "math": math}
+                env_ns.update(s_slots)
+                if cur_val is not None:
+                    env_ns["PREV"] = int(cur_val) if cur_val.is_integer() else cur_val
+                try:
+                    exec(py_ln, env_ns, env_ns)
+                    nv = env_ns.get("cur", None)
+                    if isinstance(nv, (int, float)) and not (isinstance(nv, float) and (math.isnan(nv) or math.isinf(nv))) and nv >= 0:
+                        nv_r = round(float(nv), 4)
+                        tr_cw = content_words(tr_q)
+                        u_sz = len(s_cw | tr_cw)
+                        jacc = (len(s_cw & tr_cw) / u_sz) if u_sz > 0 else 0.0
+                        wv = pol_m * ((0.15 + jacc) ** 2)
+                        st_votes[nv_r] += wv
+                        if nv_r not in best_st_line or wv > best_st_line[nv_r]:
+                            best_st_line[nv_r] = (wv, py_ln)
+                except Exception:
+                    continue
 
-        # Sort slot-exact candidates by question content similarity first, then re-rank top-16
-        # via causal feedforward + spinor backaction (`SCORE reasoning`)
-        valid_cands.sort(key=lambda x: x[0], reverse=True)
-        for _, cand_code, cand_num, jacc in valid_cands[:16]:
-            seq_txt = f"User: {q_cue}\nAssistant:\n{cand_code}"
-            s_ids = [min(i, vocab_cap - 1) for i in tok.encode(seq_txt, add_special_tokens=False)]
-            sc_res = send_cmd(proc, "SCORE reasoning " + " ".join(map(str, s_ids)))
+            if st_votes:
+                top_nv = st_votes.most_common(1)
+                cur_val = top_nv
+                slots_consumed += len(s_slots)
+                chain_steps.append(f"{best_st_line[top_nv][1]}->{top_nv:g}")
+            else:
+                chain_complete = False
+                break
 
-            ppl = float(sc_res.get("ppl", 1e9))
-            w_vote = (1.0 / max(1.0, ppl)) * (0.25 + jacc)
-            votes[cand_num] += w_vote
-            short_c = " ; ".join(cand_code.splitlines())[:70]
-            if cand_num not in best_code_for_ans or w_vote > best_code_for_ans[cand_num][0]:
-                best_code_for_ans[cand_num] = (w_vote, short_c)
+        pred_num = ""
+        used_code = ""
+        mode_tag = ""
+        if chain_complete and cur_val is not None and len(chain_steps) >= 2 and slots_consumed == len(total_q_slots):
+            pred_num = fmt_num(cur_val)
+            used_code = " | ".join(chain_steps)[:75]
+            mode_tag = "chain"
 
-        pred_num = votes.most_common(1)[0][0] if votes else ""
-        used_code = best_code_for_ans[pred_num][1] if pred_num in best_code_for_ans else raw_top
+
+        # --- Pass B: Whole-program typed-slot + SCORE feedforward/backaction fallback ---
+        if not pred_num:
+            q_delex, q_slots = delex_typed(q, pref="")
+            q_tagged = add_pol(q_delex)
+            q_cue = extract_operator_cue(q_tagged)
+            q_slot_set = set(q_slots.keys())
+            q_cwords = content_words(q_tagged)
+            ids = [min(i, vocab_cap - 1) for i in tok.encode(q_cue, add_special_tokens=False)]
+            res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, ids)))
+
+            votes: Counter = Counter()
+            best_code_for_ans: dict[str, tuple[float, str]] = dict()
+            valid_cands: list[tuple[float, str, str, float]] = list()
+            raw_top = ""
+
+            for m_ep in (res.get("matches") or list()):
+                ep_toks = m_ep.get("tokens") or list()
+                if not ep_toks:
+                    continue
+                ep_lines = [ln for ln in tok.decode(ep_toks, skip_special_tokens=True).strip().splitlines() if ln.strip() and not ln.strip().startswith("```")]
+                if len(ep_lines) < 2:
+                    continue
+                train_q_line = ep_lines[0].strip()
+                code_txt = "\n".join(ep_lines[1:]).strip()
+                if code_txt.startswith("cur ="):
+                    continue
+
+                if not raw_top and code_txt:
+                    raw_top = " ; ".join(code_txt.splitlines())[:70]
+                if not code_txt or any(bad in code_txt for bad in ("import ", "__", "open(", "exec(", "eval(", "os.", "sys.", "subprocess")):
+                    continue
+
+                used_slots = set(re.findall(r"\b(?:VAL|CUR|PCT)_\d+\b", code_txt))
+                if used_slots != q_slot_set:
+                    continue
+
+                code_no_slots = re.sub(r"\b(?:VAL|CUR|PCT|step)_\d+\b", "", code_txt)
+                stray_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", code_no_slots)]
+                if any(n not in (0, 0.5, 1, 2, 3, 4, 5, 6, 7, 10, 12, 24, 30, 60, 100, 365) for n in stray_nums):
+                    continue
+
+                env_ns = {"__builtins__": safe_builtins, "math": math, "Fraction": fractions.Fraction, "Decimal": decimal.Decimal}
+                env_ns.update(q_slots)
+                try:
+                    exec(code_txt, env_ns, env_ns)
+                    val = env_ns.get("ans", None)
+                    if isinstance(val, (int, float, fractions.Fraction, decimal.Decimal)) and not (isinstance(val, float) and (math.isnan(val) or math.isinf(val))) and val >= 0:
+                        cand_num = fmt_num(float(val))
+                        tr_cwords = content_words(train_q_line)
+                        union_sz = len(q_cwords | tr_cwords)
+                        jacc = (len(q_cwords & tr_cwords) / union_sz) if union_sz > 0 else 0.0
+                        valid_cands.append((jacc, code_txt, cand_num, jacc))
+                except Exception:
+                    continue
+
+            valid_cands.sort(key=lambda x: x[0], reverse=True)
+            for _, cand_code, cand_num, jacc in valid_cands[:16]:
+                seq_txt = f"User: {q_cue}\nAssistant:\n{cand_code}"
+                s_ids = [min(i, vocab_cap - 1) for i in tok.encode(seq_txt, add_special_tokens=False)]
+                sc_res = send_cmd(proc, "SCORE reasoning " + " ".join(map(str, s_ids)))
+                ppl = float(sc_res.get("ppl", 1e9))
+                w_vote = (1.0 / max(1.0, ppl)) * (0.25 + jacc)
+                votes[cand_num] += w_vote
+                short_c = " ; ".join(cand_code.splitlines())[:70]
+                if cand_num not in best_code_for_ans or w_vote > best_code_for_ans[cand_num][0]:
+                    best_code_for_ans[cand_num] = (w_vote, short_c)
+
+            pred_num = votes.most_common(1)[0][0] if votes else ""
+            used_code = best_code_for_ans[pred_num][1] if pred_num in best_code_for_ans else raw_top
+            mode_tag = "whole"
 
         latencies.append((time.perf_counter() - t0) * 1000.0)
         if idx < 5:
-            print(f"  [GSM8K sample {idx+1}] gold={gold_num} pred={pred_num} slots={list(q_slots.keys())} code={repr(used_code)}")
+            print(f"  [GSM8K sample {idx+1}] ({mode_tag}) gold={gold_num} pred={pred_num} code={repr(used_code)}")
         if pred_num and gold_num:
             try:
                 if abs(float(pred_num) - float(gold_num)) < 1e-4:

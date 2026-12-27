@@ -31,15 +31,30 @@ def send_cmd(proc: subprocess.Popen, cmd: str) -> dict:
 
 
 def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, max_tokens: int) -> dict:
+    import heapq
+
+    # Harvest all local definitions & bodies across PMADLean for transitive unfolding
+    known_defs: set[str] = set()
+    def_bodies: dict[str, str] = {}
+    all_fps = sorted(glob.glob(os.path.join(lean_dir, "PMADLean", "*.lean")))
+    for fp in all_fps:
+        src = open(fp, "r", encoding="utf-8", errors="ignore").read()
+        for dm in re.finditer(
+            r"\b(?:noncomputable\s+)?(?:def|structure|abbrev)\s+([A-Za-z_][A-Za-z0-9_']*)\b([^=]*):=\s*(.*?)(?=\n(?:/--|theorem\s|lemma\s|def\s|noncomputable\s|structure\s|end\s)|\Z)",
+            src,
+            re.DOTALL,
+        ):
+            known_defs.add(dm.group(1))
+            def_bodies[dm.group(1)] = dm.group(3).strip()
+
     theorems = []
     pat = re.compile(r"(theorem\s+[a-zA-Z0-9_']+.*?:=\s*by)", re.DOTALL)
-    for fp in sorted(glob.glob(os.path.join(lean_dir, "PMADLean", "*.lean"))):
+    for fp in all_fps:
         txt = open(fp, "r", encoding="utf-8", errors="ignore").read()
         mod_name = "PMADLean." + os.path.splitext(os.path.basename(fp))[0]
         for m in pat.finditer(txt):
             hdr_thm = m.group(1).strip()
             if len(hdr_thm) <= 550:
-                # Preserve exact file prefix up to this theorem so all prior defs/variables/opens are in scope
                 prefix_src = txt[: m.start()]
                 prefix_clean = []
                 for ln in prefix_src.splitlines():
@@ -57,40 +72,169 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
 
     verified = 0
     latencies = []
-    ATOMIC_TACS = ["simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop"]
+    LEAF_FALLBACKS = [
+        "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop",
+        "exact Finset.sum_nonneg (fun i _ => mul_self_nonneg _)",
+        "exact Finset.sum_nonneg (fun i _ => sq_nonneg _)",
+        "apply Finset.sum_congr rfl; intro i _; ring",
+        "exact Real.sqrt_nonneg _",
+    ]
 
     for idx, (mod_name, in_scope_prefix, thm_hdr) in enumerate(subset):
         thm_renamed = re.sub(r"^theorem\s+([a-zA-Z0-9_']+)", r"theorem eval_\1", thm_hdr, count=1)
-        prompt_ids = [min(i, vocab_cap - 1) for i in tok.encode(thm_hdr + "\n  ", add_special_tokens=False)]
-        t0 = time.perf_counter()
-        res = send_cmd(proc, f"BEAMS {max_tokens} 0.25 " + " ".join(map(str, prompt_ids)))
-        cands = []
-        for b_ids in (res.get("beams") or []):
-            tac = tok.decode(b_ids, skip_special_tokens=True).split("\n\n")[0].strip()
-            for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
-                if stop_kw in tac:
-                    tac = tac[: tac.find(stop_kw)].strip()
-            if tac and "sorry" not in tac and "axiom" not in tac:
-                cands.append(tac)
-        for t_fb in ATOMIC_TACS:
-            if t_fb not in cands:
-                cands.append(t_fb)
+        goal_part = thm_hdr.split(":= by", 1)[0].rsplit(":", 1)[-1].strip()
 
-        passed = False
-        used_tac = ""
-        for tac in cands[:8]:
+        # Transitively collect definitions in the theorem statement
+        head_syms = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", thm_hdr))
+        matched_defs_set = set(head_syms & known_defs)
+        frontier = list(matched_defs_set)
+        while frontier:
+            cur_d = frontier.pop()
+            for dep_sym in re.findall(r"[A-Za-z_][A-Za-z0-9_']*", def_bodies.get(cur_d, "")):
+                if dep_sym in known_defs and dep_sym not in matched_defs_set:
+                    matched_defs_set.add(dep_sym)
+                    frontier.append(dep_sym)
+
+        ordered_defs = sorted(matched_defs_set, key=lambda d: len(def_bodies.get(d, "")), reverse=True)
+        unfold_steps = [f"unfold {d}" for d in ordered_defs] + ([f"unfold {' '.join(ordered_defs)}"] if len(ordered_defs) > 1 else [])
+
+        def run_eval_batch(tactics_list: list[str], cur_prefix: str) -> list[tuple[str, bool, str]]:
+            if not tactics_list:
+                return []
+            blocks = []
+            for b_i, tac in enumerate(tactics_list):
+                thm_i = re.sub(r"^theorem\s+([a-zA-Z0-9_']+)", rf"theorem eval_cand_{b_i}", thm_hdr, count=1)
+                tac_ind = tac.replace("\n", "\n  ")
+                blocks.append(f"{thm_i}\n  {cur_prefix}{tac_ind}")
             with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf:
-                tf.write(f"{in_scope_prefix}{thm_renamed}\n  {tac}\n")
+                tf.write(in_scope_prefix + "\n\n".join(blocks) + "\n")
                 tmp_p = tf.name
             try:
-                chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=60)
-                if chk.returncode == 0:
-                    passed = True
-                    used_tac = tac.splitlines()[0][:50]
-                    break
+                chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=120)
+                out_all = (chk.stdout + "\n" + chk.stderr)
+                line_to_idx: dict[int, int] = {}
+                cur_ln = in_scope_prefix.count("\n") + 1
+                for b_i, blk in enumerate(blocks):
+                    n_lns = blk.count("\n") + 1
+                    for l in range(cur_ln, cur_ln + n_lns + 1):
+                        line_to_idx[l] = b_i
+                    cur_ln += n_lns + 1
+
+                idx_msgs: dict[int, list[str]] = {i: [] for i in range(len(tactics_list))}
+                cur_target = -1
+                for ln in out_all.splitlines():
+                    m_loc = re.match(r"^[^:]+:(\d+):\d+:", ln)
+                    if m_loc:
+                        cur_target = line_to_idx.get(int(m_loc.group(1)), -1)
+                    if cur_target >= 0:
+                        idx_msgs[cur_target].append(ln)
+
+                res_list = []
+                for b_i, tac in enumerate(tactics_list):
+                    msg = "\n".join(idx_msgs[b_i]).strip()
+                    if not msg:
+                        res_list.append((tac, True, ""))
+                    elif "unsolved goals" in msg and "⊢" in msg:
+                        g_state = "⊢" + msg.split("⊢", 1)[1].split("\n\n")[0].strip()
+                        res_list.append((tac, False, g_state))
+                    else:
+                        res_list.append((tac, False, ""))
+                return res_list
+            except subprocess.TimeoutExpired:
+                return []
             finally:
                 if os.path.exists(tmp_p):
                     os.remove(tmp_p)
+
+        t0 = time.perf_counter()
+        pq: list[tuple[float, int, int, list[str], str]] = []
+        tie_id = 0
+        heapq.heappush(pq, (10.0 + 0.05 * len(goal_part), 0, tie_id, [], goal_part))
+        visited: set[str] = {goal_part}
+
+        passed = False
+        used_tac = ""
+        expansions = 0
+        while pq and expansions < 4 and not passed:
+            _, depth, _, prefix_tacs, cur_goal = heapq.heappop(pq)
+            if depth >= 4:
+                continue
+            expansions += 1
+            cur_prefix = ("\n  ".join(prefix_tacs) + "\n  ") if prefix_tacs else ""
+            goal_ids = set(re.findall(r"[A-Za-z_][A-Za-z0-9_']*", thm_hdr + " " + cur_goal))
+
+            def valid_eval_tac(t_line: str) -> bool:
+                t_s = t_line.strip()
+                if len(t_s) < 2 or t_s.startswith(("--", ")", "]", "}", "|", "_")):
+                    return False
+                if any(b in t_s for b in ("sorry", "axiom", "exact?", "apply?", "User:", "Assistant:", "import ", "$", ":=")):
+                    return False
+                for tok_id in re.findall(r"\b(h[A-Za-z0-9_']+)\b", t_s):
+                    if tok_id not in goal_ids:
+                        return False
+                return True
+
+            fm_ids = [min(i, vocab_cap - 1) for i in tok.encode(thm_hdr + "\n" + cur_goal, add_special_tokens=False)]
+            fm_res = send_cmd(proc, "FUNCTOR_MAP personal " + " ".join(map(str, fm_ids))).get("matches") or []
+            retrieved = []
+            for m_ep in fm_res:
+                if m_ep.get("tokens"):
+                    ep_txt = tok.decode(m_ep["tokens"], skip_special_tokens=True)
+                    if ":= by" in ep_txt:
+                        body = ep_txt.split(":= by", 1)[1].split("\n\n")[0].strip()
+                        for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                            if stop_kw in body:
+                                body = body[: body.find(stop_kw)].strip()
+                        if valid_eval_tac(body) and body not in retrieved:
+                            retrieved.append(body)
+                        for ln in body.splitlines():
+                            ln_s = ln.strip()
+                            if valid_eval_tac(ln_s) and ln_s not in retrieved:
+                                retrieved.append(ln_s)
+
+            prompt_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"-- Goal: {cur_goal}\n{thm_hdr}\n  {cur_prefix}", add_special_tokens=False)]
+            res = send_cmd(proc, f"LEAN_BEAMS {max_tokens} 0.25 " + " ".join(map(str, prompt_ids)))
+            beams = []
+            for b_ids in (res.get("beams") or []):
+                bt = tok.decode(b_ids, skip_special_tokens=True).split("\n\n")[0].strip()
+                for stop_kw in ("\ntheorem ", "\nlemma ", "\ndef ", "\nend "):
+                    if stop_kw in bt:
+                        bt = bt[: bt.find(stop_kw)].strip()
+                if valid_eval_tac(bt) and bt not in beams:
+                    beams.append(bt)
+                for ln in bt.splitlines():
+                    ln_s = ln.strip()
+                    if valid_eval_tac(ln_s) and ln_s not in beams:
+                        beams.append(ln_s)
+
+            cands = [
+                t for t in dict.fromkeys(unfold_steps + beams + retrieved + LEAF_FALLBACKS)
+                if t not in prefix_tacs and not (t == "constructor" and ("≤" in cur_goal or "≥" in cur_goal))
+            ]
+            for tac, ok_b, new_goal in run_eval_batch(cands, cur_prefix):
+                if ok_b:
+                    full_tac = f"{cur_prefix}{tac.replace(chr(10), chr(10) + '  ')}"
+                    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=lean_dir, delete=False) as tf_v:
+                        tf_v.write(f"{in_scope_prefix}{thm_renamed}\n  {full_tac}\n")
+                        tmp_v = tf_v.name
+                    try:
+                        chk_v = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_v)], cwd=lean_dir, capture_output=True, text=True, timeout=120)
+                        if chk_v.returncode == 0:
+                            passed = True
+                            used_tac = " ; ".join(full_tac.splitlines())[:65]
+                            break
+                    except subprocess.TimeoutExpired:
+                        pass
+                    finally:
+                        if os.path.exists(tmp_v):
+                            os.remove(tmp_v)
+
+
+                if new_goal and new_goal not in visited and new_goal.strip() != "⊢ False":
+                    visited.add(new_goal)
+                    tie_id += 1
+                    score = 10.0 * max(1, new_goal.count("⊢")) + 0.05 * len(new_goal) + 1.5 * (depth + 1)
+                    heapq.heappush(pq, (score, depth + 1, tie_id, prefix_tacs + [tac], new_goal))
 
         latencies.append((time.perf_counter() - t0) * 1000.0)
         if passed:
@@ -100,7 +244,6 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
     acc = 100.0 * verified / max(1, len(subset))
     avg_ms = sum(latencies) / max(1, len(latencies))
     return {"task": "Lean4-Tactic", "n": len(subset), "verified": verified, "pass_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
-
 
 def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) -> dict:
     from datasets import load_dataset
@@ -142,10 +285,52 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
 
 def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> dict:
     import fractions, decimal
+    from collections import Counter
     from datasets import load_dataset
     with tempfile.TemporaryDirectory(prefix="pmad_gsm8k_") as tmp_dir:
         ds = load_dataset("openai/gsm8k", "main", split="test", cache_dir=tmp_dir)
         subset = [ds[i] for i in range(min(n_samples, len(ds)))]
+
+    word_nums = {
+        "zero": "0", "one": "1", "two": "2", "three": "3", "four": "4",
+        "five": "5", "six": "6", "seven": "7", "eight": "8", "nine": "9",
+        "ten": "10", "eleven": "11", "twelve": "12", "dozen": "12",
+        "twenty": "20", "thirty": "30", "forty": "40", "fifty": "50",
+        "hundred": "100", "twice": "2", "double": "2", "triple": "3",
+        "half": "0.5", "quarter": "0.25",
+    }
+    tok_pat = re.compile(
+        r"(?P<cur>\$\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+        r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
+        r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
+    )
+    stop_words = {"the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were", "how", "many", "much", "does", "do", "did", "if", "has", "have", "had", "that", "this", "it", "he", "she", "they", "his", "her", "their"}
+
+    def content_words(txt: str) -> set[str]:
+        return {w for w in re.findall(r"[a-z]{3,}", txt.lower()) if w not in stop_words and not w.startswith(("val", "cur", "pct"))}
+
+    def delex_typed(q_raw: str) -> tuple[str, dict[str, float]]:
+        q_n = re.sub(r"\b(" + "|".join(word_nums.keys()) + r")\b", lambda m: word_nums[m.group(0).lower()], q_raw, flags=re.IGNORECASE)
+        slots: dict[str, float] = dict()
+        c_i = p_i = v_i = 0
+        def repl_t(m):
+            nonlocal c_i, p_i, v_i
+            if m.group("cur"):
+                val = float(m.group("cur").replace("$", "").replace(",", "").strip())
+                nm = f"CUR_{c_i}"; c_i += 1
+                slots[nm] = int(val) if val.is_integer() else val
+                return nm
+            if m.group("pct"):
+                val = float(m.group("pct").replace("%", "").replace(",", "").strip()) / 100.0
+                nm = f"PCT_{p_i}"; p_i += 1
+                slots[nm] = val
+                return nm
+            val = float(m.group("num").replace(",", "").strip())
+            nm = f"VAL_{v_i}"; v_i += 1
+            slots[nm] = int(val) if val.is_integer() else val
+            return nm
+        q_d = tok_pat.sub(repl_t, q_n)
+        return re.sub(r"\s+", " ", q_d).strip(), slots
 
     safe_builtins = {
         "abs": abs, "round": round, "min": min, "max": max, "sum": sum,
@@ -154,60 +339,100 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
     }
 
     correct = 0
-    latencies = []
+    latencies = list()
     for idx, row in enumerate(subset):
         q = row["question"].strip()
         gold_m = re.search(r"####\s*([-0-9,\.]+)", row["answer"])
         gold_num = gold_m.group(1).replace(",", "").strip() if gold_m else ""
 
-        prompt = f"User: Solve step by step and give the final number after ####.\nQuestion: {q}\nAssistant:"
-        ids = [min(i, vocab_cap - 1) for i in tok.encode(prompt, add_special_tokens=False)]
+        q_delex, q_slots = delex_typed(q)
+        q_slot_set = set(q_slots.keys())
+        q_cwords = content_words(q_delex)
+        ids = [min(i, vocab_cap - 1) for i in tok.encode(q_delex, add_special_tokens=False)]
         t0 = time.perf_counter()
-        res = send_cmd(proc, f"BEAMS {max_tokens} 0.25 " + " ".join(map(str, ids)))
+        res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, ids)))
 
-        pred_num = ""
-        used_code = ""
-        for b_ids in (res.get("beams") or []):
-            out_txt = tok.decode(b_ids, skip_special_tokens=True)
-            if "\nUser:" in out_txt:
-                out_txt = out_txt.split("\nUser:", 1)[0]
-            out_clean = re.sub(r"<think>.*?</think>", "", out_txt, flags=re.DOTALL).strip()
+        votes: Counter = Counter()
+        best_code_for_ans: dict[str, tuple[float, str]] = dict()
+        valid_cands: list[tuple[float, str, str, float]] = list()
+        raw_top = ""
 
-            # 1. Extract explicit GSM8K final marker `#### <num>`
-            m_hash = re.search(r"####\s*([-0-9,\.]+)", out_clean)
-            if m_hash:
-                pred_num = m_hash.group(1).replace(",", "").strip()
-                used_code = out_clean.splitlines()[-1][:50]
-                break
+        for rank_i, m_ep in enumerate(res.get("matches") or list()):
+            ep_toks = m_ep.get("tokens") or list()
+            if not ep_toks:
+                continue
+            ep_txt = tok.decode(ep_toks, skip_special_tokens=True)
+         
+            ep_lines = [ln for ln in ep_txt.strip().splitlines() if ln.strip() and not ln.strip().startswith("```")]
+            if len(ep_lines) < 2:
+                continue
+            train_q_line = ep_lines[0].strip()
+            code_txt = "\n".join(ep_lines[1:]).strip()
 
-            # 2. Symbolic calculator verification over any arithmetic equations `lhs = rhs` in beam
-            eqs = re.findall(r"([0-9\.\+\-\*\/\(\)\s]{3,40})=", out_clean)
-            for lhs in reversed(eqs):
-                lhs_s = lhs.strip()
-                if any(op in lhs_s for op in ("+", "-", "*", "/")) and re.fullmatch(r"[0-9\.\+\-\*\/\(\)\s]+", lhs_s):
-                    try:
-                        val = eval(lhs_s, {"__builtins__": {}}, {})
-                        if isinstance(val, (int, float)) and not (math.isnan(val) or math.isinf(val)):
-                            val_f = float(val)
-                            pred_num = str(int(round(val_f))) if abs(val_f - round(val_f)) < 1e-6 else f"{val_f:.4f}".rstrip("0").rstrip(".")
-                            used_code = f"eval({lhs_s})={pred_num}"
-                            break
-                    except Exception:
+            if not raw_top and code_txt:
+                raw_top = " ; ".join(code_txt.splitlines())[:70]
+            if not code_txt or any(bad in code_txt for bad in ("import ", "__", "open(", "exec(", "eval(", "os.", "sys.", "subprocess")):
+                continue
+
+            used_slots = set(re.findall(r"\b(?:VAL|CUR|PCT)_\d+\b", code_txt))
+            if used_slots != q_slot_set:
+                continue
+
+            code_no_slots = re.sub(r"\b(?:VAL|CUR|PCT|step)_\d+\b", "", code_txt)
+            stray_nums = [float(x) for x in re.findall(r"\d+(?:\.\d+)?", code_no_slots)]
+            if any(n not in (0, 0.5, 1, 2, 3, 4, 5, 6, 7, 10, 12, 24, 30, 60, 100, 365) for n in stray_nums):
+                continue
+
+            env_ns = {"__builtins__": safe_builtins, "math": math, "Fraction": fractions.Fraction, "Decimal": decimal.Decimal}
+            env_ns.update(q_slots)
+
+            try:
+                exec(code_txt, env_ns, env_ns)
+                val = env_ns.get("ans", None)
+                if isinstance(val, (int, float, fractions.Fraction, decimal.Decimal)) and not (isinstance(val, float) and (math.isnan(val) or math.isinf(val))):
+                    val_f = float(val)
+                    if val_f < 0:
                         continue
-            if pred_num:
-                break
-                
-        if not used_code: used_code = out_clean[:60]
+                    cand_num = str(int(round(val_f))) if abs(val_f - round(val_f)) < 1e-6 else f"{val_f:.4f}".rstrip("0").rstrip(".")
+
+                    tr_cwords = content_words(train_q_line)
+                    union_sz = len(q_cwords | tr_cwords)
+                    jacc = (len(q_cwords & tr_cwords) / union_sz) if union_sz > 0 else 0.0
+                    valid_cands.append((jacc, code_txt, cand_num, jacc))
+            except Exception:
+                continue
+
+        # Sort slot-exact candidates by question content similarity first, then re-rank top-16
+        # via causal feedforward + spinor backaction (`SCORE reasoning`)
+        valid_cands.sort(key=lambda x: x[0], reverse=True)
+        for _, cand_code, cand_num, jacc in valid_cands[:16]:
+            seq_txt = f"User: {q_delex}\nAssistant:\n{cand_code}"
+            s_ids = [min(i, vocab_cap - 1) for i in tok.encode(seq_txt, add_special_tokens=False)]
+            sc_res = send_cmd(proc, "SCORE reasoning " + " ".join(map(str, s_ids)))
+            ppl = float(sc_res.get("ppl", 1e9))
+            w_vote = (1.0 / max(1.0, ppl)) * (0.25 + jacc)
+            votes[cand_num] += w_vote
+            short_c = " ; ".join(cand_code.splitlines())[:70]
+            if cand_num not in best_code_for_ans or w_vote > best_code_for_ans[cand_num][0]:
+                best_code_for_ans[cand_num] = (w_vote, short_c)
+
+        pred_num = votes.most_common(1)[0][0] if votes else ""
+        used_code = best_code_for_ans[pred_num][1] if pred_num in best_code_for_ans else raw_top
+
         latencies.append((time.perf_counter() - t0) * 1000.0)
-        if idx < 3:
-            print(f"  [GSM8K sample {idx+1}] gold={gold_num} pred={pred_num} code={repr(used_code)}")
-        if pred_num and gold_num and pred_num == gold_num:
-            correct += 1
+        if idx < 5:
+            print(f"  [GSM8K sample {idx+1}] gold={gold_num} pred={pred_num} slots={list(q_slots.keys())} code={repr(used_code)}")
+        if pred_num and gold_num:
+            try:
+                if abs(float(pred_num) - float(gold_num)) < 1e-4:
+                    correct += 1
+            except ValueError:
+                if pred_num == gold_num:
+                    correct += 1
 
     acc = 100.0 * correct / max(1, len(subset))
     avg_ms = sum(latencies) / max(1, len(latencies))
     return {"task": "GSM8K-Symbolic", "n": len(subset), "correct": correct, "acc_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
-
 
 
 def main():

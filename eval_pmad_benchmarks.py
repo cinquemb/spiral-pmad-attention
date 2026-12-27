@@ -393,25 +393,25 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
 
         t0 = time.perf_counter()
 
-        # --- Pass A: Sentence-by-sentence compositional state chaining ---
+        # --- Pass A: Stateful prefix-accumulated compositional chaining ---
         sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", q) if s.strip()]
         cur_val: float | None = None
         chain_steps: list[str] = list()
+        running_prefix: list[str] = list()
         chain_complete = True
-        slots_consumed = 0
-        _, total_q_slots = delex_typed(q, pref="")
+        min_step_jacc = 1.0
 
         for s_raw in sents:
             s_delex, s_slots = delex_typed(s_raw, pref="S")
-            # Skip sentences that introduce no numeric operands (prevents hallucinated trailing ops on `?` sentences)
             if not s_slots:
                 continue
             s_cue = add_pol(s_delex, extra=("HAS_PREV" if cur_val is not None else ""))
             if cur_val is None and len(s_slots) == 1:
                 _, only_v = next(iter(s_slots.items()))
                 cur_val = float(only_v)
-                slots_consumed += 1
+                init_step = f"cur = {only_v}"
                 chain_steps.append(f"cur={only_v}")
+                running_prefix.append(f"{s_cue} -> {init_step}")
                 continue
 
             req_s = set(s_slots.keys())
@@ -419,11 +419,14 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
                 req_s.add("PREV")
 
             s_cw = content_words(s_cue)
-            s_ids = [min(i, vocab_cap - 1) for i in tok.encode(s_cue, add_special_tokens=False)]
-            s_res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, s_ids)))
+            stateful_cue = " | ".join(running_prefix + [s_cue])
+            s_ids = [min(i, vocab_cap - 1) for i in tok.encode(stateful_cue, add_special_tokens=False)]
+            s_res = send_cmd(proc, "FUNCTOR_MAP reasoning-stepwise " + " ".join(map(str, s_ids)))
 
             st_votes: Counter = Counter()
-            best_st_line: dict[float, tuple[float, str]] = dict()
+            best_st_line: dict[float, tuple[float, str, float]] = dict()
+            step_cands: list[tuple[float, str, float, float]] = list()
+
             for m_ep in (s_res.get("matches") or list()):
                 ep_toks = m_ep.get("tokens") or list()
                 if not ep_toks:
@@ -431,7 +434,9 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
                 ep_lns = [ln.strip() for ln in tok.decode(ep_toks, skip_special_tokens=True).splitlines() if ln.strip() and not ln.strip().startswith("```")]
                 if len(ep_lns) < 2:
                     continue
-                tr_q, py_ln = ep_lns, ep_lns[1]
+                    
+                tr_q, py_ln = ep_lns[0], ep_lns[1]
+
                 if not py_ln.startswith("cur ="):
                     continue
                 used_s = set(re.findall(r"\b(?:PREV|SVAL_\d+|SCUR_\d+|SPCT_\d+)\b", py_ln))
@@ -458,17 +463,28 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
                         u_sz = len(s_cw | tr_cw)
                         jacc = (len(s_cw & tr_cw) / u_sz) if u_sz > 0 else 0.0
                         wv = pol_m * ((0.15 + jacc) ** 2)
-                        st_votes[nv_r] += wv
-                        if nv_r not in best_st_line or wv > best_st_line[nv_r]:
-                            best_st_line[nv_r] = (wv, py_ln)
+                        step_cands.append((wv, py_ln, nv_r, jacc))
                 except Exception:
                     continue
 
+            step_cands.sort(key=lambda x: x[0], reverse=True)
+            for base_w, py_ln, nv_r, jacc in step_cands[:8]:
+                sc_txt = f"User: {stateful_cue}\nAssistant:\n{py_ln}"
+                sc_ids = [min(i, vocab_cap - 1) for i in tok.encode(sc_txt, add_special_tokens=False)]
+                sc_out = send_cmd(proc, "SCORE reasoning-stepwise " + " ".join(map(str, sc_ids)))
+                ppl_s = float(sc_out.get("ppl", 1e9))
+                tot_w = base_w * (1.0 / max(1.0, ppl_s))
+                st_votes[nv_r] += tot_w
+                if nv_r not in best_st_line or tot_w > best_st_line[nv_r][0]:
+                    best_st_line[nv_r] = (tot_w, py_ln, jacc)
+
             if st_votes:
-                top_nv = st_votes.most_common(1)
+                top_nv = st_votes.most_common(1)[0][0]
+                _, chosen_py, chosen_jacc = best_st_line[top_nv]
+                min_step_jacc = min(min_step_jacc, chosen_jacc)
                 cur_val = top_nv
-                slots_consumed += len(s_slots)
-                chain_steps.append(f"{best_st_line[top_nv][1]}->{top_nv:g}")
+                chain_steps.append(f"{chosen_py}->{top_nv:g}")
+                running_prefix.append(f"{s_cue} -> {chosen_py}")
             else:
                 chain_complete = False
                 break
@@ -476,10 +492,11 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
         pred_num = ""
         used_code = ""
         mode_tag = ""
-        if chain_complete and cur_val is not None and len(chain_steps) >= 2 and slots_consumed == len(total_q_slots):
+        if chain_complete and cur_val is not None and len(chain_steps) >= 2 and cur_val > 0 and min_step_jacc >= 0.25:
             pred_num = fmt_num(cur_val)
             used_code = " | ".join(chain_steps)[:75]
             mode_tag = "chain"
+
 
 
         # --- Pass B: Whole-program typed-slot + SCORE feedforward/backaction fallback ---

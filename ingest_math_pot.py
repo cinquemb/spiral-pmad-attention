@@ -233,10 +233,12 @@ def extract_gsm8k_whole_and_steps(ds, max_items: int) -> tuple[list[tuple[str, s
                 q_tagged = add_polarity_tags(q_delex)
                 whole_pairs.append((extract_operator_cue(q_tagged), q_tagged, "\n".join(code_lines)))
 
-        # 2. Sentence-by-sentence compositional step episodes (HAS_PREV + SVAL_i/SCUR_i/SPCT_i)
+        # 2. Stateful prefix-accumulated compositional step episodes (s_1 + step_1 + ... + s_k)
         sents = [s.strip() for s in re.split(r"(?<=[.?!])\s+", q) if s.strip()]
         prev_val: float | None = None
         sent_idx = 0
+        running_prefix: list[str] = list()
+
         for expr, rhs_str in eqs:
             expr_c = expr.strip()
             if not re.fullmatch(r"[0-9\.\+\-\*\/\(\)\s]+", expr_c):
@@ -274,8 +276,13 @@ def extract_gsm8k_whole_and_steps(ds, max_items: int) -> tuple[list[tuple[str, s
             bound_step = re.sub(r"\b(SPCT_\d+)\s*\*\s*0\.01\b", r"\1", bound_step)
 
             if any(tok in bound_step for tok in ("PREV", "SVAL_", "SCUR_", "SPCT_")):
-                step_pairs.append((s_tagged, s_tagged, f"cur = {bound_step}"))
+                py_step = f"cur = {bound_step}"
+                # Carry accumulated prior sentences + executed steps in the spinor cue!
+                stateful_cue = " | ".join(running_prefix + [s_tagged])
+                step_pairs.append((stateful_cue, s_tagged, py_step))
+                running_prefix.append(f"{s_tagged} -> {py_step}")
             prev_val = rhs_val
+
 
     return whole_pairs, step_pairs
 
@@ -298,26 +305,28 @@ def extract_svamp_episodes(ds) -> list[tuple[str, str, str]]:
     return pairs
 
 def main():
-    p = argparse.ArgumentParser(description="Unified typed-slot + sentence-step PoT math ingestion")
+    p = argparse.ArgumentParser(description="Dual-cartridge typed-slot whole-program + sentence-step PoT ingestion")
     p.add_argument("--daemon", default="./pmad_daemon")
     p.add_argument("--cart", default="cartridges/pmad_philosophy_sem_v152064.pmad")
     p.add_argument("--out", default="cartridges/pmad_gsm8k_delex_v152064.pmad")
+    p.add_argument("--out-steps", default="cartridges/pmad_gsm8k_stepwise_v152064.pmad")
     p.add_argument("--tokenizer", default="Qwen/Qwen2.5-1.5B")
     p.add_argument("--vocab-cap", type=int, default=152064)
     p.add_argument("--max-pot", type=int, default=100000)
     p.add_argument("--max-gsm", type=int, default=10000)
-    p.add_argument("--max-steps", type=int, default=0)
+    p.add_argument("--max-steps", type=int, default=30000)
     args = p.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
-    episodes: list[tuple[str, str, str]] = list()
+    whole_episodes: list[tuple[str, str, str]] = list()
+    step_episodes: list[tuple[str, str, str]] = list()
 
     with tempfile.TemporaryDirectory(prefix="pmad_pot_") as tmp_dir:
         try:
             ds_mi = load_dataset("TIGER-Lab/MathInstruct", split="train", cache_dir=tmp_dir)
             pot_pairs = extract_pot_episodes(ds_mi, args.max_pot)
             print(f"[dataset] TIGER-Lab/MathInstruct: extracted {len(pot_pairs)} typed-slot PoT episodes")
-            episodes.extend(pot_pairs)
+            whole_episodes.extend(pot_pairs)
         except Exception as e:
             print(f"[skip] TIGER-Lab/MathInstruct: {type(e).__name__}: {str(e)[:100]}")
 
@@ -325,10 +334,9 @@ def main():
             ds_gsm = load_dataset("openai/gsm8k", "main", split="train", cache_dir=tmp_dir)
             whole_gsm, step_gsm = extract_gsm8k_whole_and_steps(ds_gsm, args.max_gsm)
             print(f"[dataset] openai/gsm8k (train): extracted {len(whole_gsm)} whole-program + {len(step_gsm)} sentence-step episodes")
-            episodes.extend(whole_gsm)
+            whole_episodes.extend(whole_gsm)
             if args.max_steps > 0:
-               episodes.extend(step_gsm[: args.max_steps])
-
+                step_episodes.extend(step_gsm[: args.max_steps])
         except Exception as e:
             print(f"[skip] openai/gsm8k: {type(e).__name__}: {str(e)[:100]}")
 
@@ -336,54 +344,63 @@ def main():
             ds_svamp = load_dataset("ChilleD/SVAMP", split="train", cache_dir=tmp_dir)
             svamp_pairs = extract_svamp_episodes(ds_svamp)
             print(f"[dataset] ChilleD/SVAMP (train): extracted {len(svamp_pairs)} typed-slot equations")
-            episodes.extend(svamp_pairs)
+            whole_episodes.extend(svamp_pairs)
         except Exception as e:
             print(f"[skip] ChilleD/SVAMP: {type(e).__name__}: {str(e)[:100]}")
 
-    if not episodes:
-        print("No episodes extracted.")
-        return
-
-    print(f"\nTotal unified math episodes to ingest: {len(episodes)}")
+    print(f"\nTotal episodes -> whole: {len(whole_episodes)} | stepwise: {len(step_episodes)}")
     proc = subprocess.Popen(
-        [args.daemon, f"target:{args.cart}"],
+        [args.daemon, f"whole:{args.cart}", f"stepwise:{args.cart}"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
     )
     ready_line = proc.stdout.readline().strip()
     print("Daemon:", ready_line)
-    if '"loaded":0' in ready_line:
-        proc.stdin.write(f"INIT target {args.vocab_cap} 128\n")
-        proc.stdin.flush()
-        print("Initialized fresh target:", proc.stdout.readline().strip())
-    else:
-        proc.stdin.write("CLEAR_EPISODES target\n")
-        proc.stdin.flush()
-        print("Cleared prior episodes:", proc.stdout.readline().strip())
-
-    learned = 0
-    for idx, (q_cue, q_full, py_code) in enumerate(episodes, 1):
-        cue_clean = q_cue.replace(":", " ")
-        full_clean = q_full.replace(":", " ")
-        ep = (
-            f"User: {cue_clean}\n"
-            f"Assistant:\n```python\n# Q: {full_clean}\n{py_code}\n```\n\n"
-        )
-        ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]
-        if 8 <= len(ids) <= 8192:
-            proc.stdin.write("LEARN target " + " ".join(map(str, ids)) + "\n")
+    for cname in ("whole", "stepwise"):
+        if '"loaded":0' in ready_line:
+            proc.stdin.write(f"INIT {cname} {args.vocab_cap} 128\n")
             proc.stdin.flush()
             proc.stdout.readline()
-            learned += 1
-        if idx % 2500 == 0:
-            print(f"  Ingested {idx}/{len(episodes)} episodes ({learned} stored)...")
+        else:
+            proc.stdin.write(f"CLEAR_EPISODES {cname}\n")
+            proc.stdin.flush()
+            proc.stdout.readline()
 
-    proc.stdin.write(f"SAVE target {args.out}\n")
+    def feed_episodes(cname: str, ep_list: list[tuple[str, str, str]]) -> int:
+        stored = 0
+        for idx, (q_cue, q_full, py_code) in enumerate(ep_list, 1):
+            cue_clean = q_cue.replace(":", " ")
+            full_clean = q_full.replace(":", " ")
+            ep = (
+                f"User: {cue_clean}\n"
+                f"Assistant:\n```python\n# Q: {full_clean}\n{py_code}\n```\n\n"
+            )
+            ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]
+            if 8 <= len(ids) <= 8192:
+                proc.stdin.write(f"LEARN {cname} " + " ".join(map(str, ids)) + "\n")
+                proc.stdin.flush()
+                proc.stdout.readline()
+                stored += 1
+            if idx % 2500 == 0:
+                print(f"  [{cname}] Ingested {idx}/{len(ep_list)} ({stored} stored)...")
+        return stored
+
+    w_cnt = feed_episodes("whole", whole_episodes)
+    s_cnt = feed_episodes("stepwise", step_episodes)
+
+    proc.stdin.write(f"SAVE whole {args.out}\n")
     proc.stdin.flush()
-    print("Saved:", proc.stdout.readline().strip())
+    print(f"Saved whole ({w_cnt} eps):", proc.stdout.readline().strip())
+
+    if s_cnt > 0:
+        proc.stdin.write(f"SAVE stepwise {args.out_steps}\n")
+        proc.stdin.flush()
+        print(f"Saved stepwise ({s_cnt} eps):", proc.stdout.readline().strip())
+
     proc.stdin.write("QUIT\n")
     proc.stdin.flush()
     proc.terminate()
 
 if __name__ == "__main__":
     main()
+
 

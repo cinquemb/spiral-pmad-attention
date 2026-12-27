@@ -259,12 +259,18 @@ def main():
         [args.daemon, f"target:{args.cart}"],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
     )
+
+
     ready_line = proc.stdout.readline().strip()
     print("Daemon:", ready_line)
     if '"loaded":0' in ready_line:
         proc.stdin.write(f"INIT target {args.vocab_cap} 128\n")
         proc.stdin.flush()
         print("Initialized fresh target:", proc.stdout.readline().strip())
+    else:
+        proc.stdin.write("CLEAR_EPISODES target\n")
+        proc.stdin.flush()
+        print("Cleared prior episodes:", proc.stdout.readline().strip())
 
     learned = 0
     for idx, (q_delex, py_code) in enumerate(episodes, 1):

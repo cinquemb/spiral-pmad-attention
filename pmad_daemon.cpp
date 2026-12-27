@@ -126,6 +126,17 @@ int main(int argc, char** argv) {
             it->second->ingest_tokens(toks);
             std::cout << "{\"status\":\"ok\",\"cmd\":\"LEARN\",\"name\":\"" << name
                       << "\",\"tokens\":" << toks.size() << "}\n" << std::flush;
+        } else if (cmd == "CLEAR_EPISODES") {
+            std::string name;
+            iss >> name;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            it->second->episode_bank.clear();
+            it->second->tok_to_episodes.clear();
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"CLEAR_EPISODES\",\"name\":\"" << name << "\"}\n" << std::flush;
         } else if (cmd == "SAVE") {
             std::string name, path;
             iss >> name >> path;

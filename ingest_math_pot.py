@@ -29,6 +29,13 @@ TOKEN_PAT = re.compile(
     r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
 )
 
+STOP_FILLER = {
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were",
+    "he", "she", "they", "his", "her", "their", "him", "them", "it", "its", "that", "this", "there",
+    "at", "by", "from", "as", "if", "then", "so", "who", "what", "when", "where", "which", "decides", "try",
+}
+
+
 def delexicalize_typed(q: str) -> tuple[str, dict[str, str]]:
     def repl_word(m):
         w = m.group(0).lower()
@@ -63,6 +70,25 @@ def delexicalize_typed(q: str) -> tuple[str, dict[str, str]]:
 
     q_delex = TOKEN_PAT.sub(repl_tok, q_norm)
     return re.sub(r"\s+", " ", q_delex).strip(), slot_vals
+    
+def extract_operator_cue(q_delex: str) -> str:
+    # 1. Final question sentence (defines target quantity: total, left, profit, each, etc.)
+    sents = [s.strip() for s in re.split(r"[.?!]+", q_delex) if s.strip()]
+    final_q = sents[-1] if sents else q_delex
+    final_words = [w for w in re.findall(r"[A-Za-z0-9_]+", final_q) if w.lower() not in STOP_FILLER]
+
+    # 2. Local 3-word relational window around every typed slot (CUR_i, PCT_i, VAL_i)
+    toks = re.findall(r"[A-Za-z0-9_]+", q_delex)
+    slot_windows: list[str] = list()
+    for i, tk in enumerate(toks):
+        if tk.startswith(("CUR_", "PCT_", "VAL_")):
+            left_w = [w for w in toks[max(0, i - 3) : i] if w.lower() not in STOP_FILLER and not w.startswith(("CUR_", "PCT_", "VAL_"))][-2:]
+            right_w = [w for w in toks[i + 1 : min(len(toks), i + 4)] if w.lower() not in STOP_FILLER and not w.startswith(("CUR_", "PCT_", "VAL_"))][:2]
+            slot_windows.extend(left_w + [tk] + right_w)
+
+    cue = " ".join(slot_windows + final_words).strip()
+    return cue if cue else q_delex
+
 
 def bind_code_to_typed_slots(code: str, slot_vals: dict[str, str]) -> str:
     num_to_slot: dict[str, str] = dict()
@@ -275,9 +301,10 @@ def main():
     learned = 0
     for idx, (q_delex, py_code) in enumerate(episodes, 1):
         q_clean = q_delex.replace(":", " ")
+        q_cue = extract_operator_cue(q_clean).replace(":", " ")
         py_code_with_q = f"# Q: {q_clean}\n{py_code}"
         ep = (
-            f"User: {q_clean}\n"
+            f"User: {q_cue}\n"
             f"Assistant:\n```python\n{py_code_with_q}\n```\n\n"
         )
         ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]

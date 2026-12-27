@@ -21,6 +21,31 @@ import math
 from transformers import AutoTokenizer
 
 
+STOP_FILLER = {
+    "the", "a", "an", "and", "or", "to", "of", "in", "on", "for", "with", "is", "are", "was", "were",
+    "he", "she", "they", "his", "her", "their", "him", "them", "it", "its", "that", "this", "there",
+    "at", "by", "from", "as", "if", "then", "so", "who", "what", "when", "where", "which", "decides", "try",
+}
+
+def extract_operator_cue(q_delex: str) -> str:
+    # 1. Final question sentence (defines target quantity: total, left, profit, each, etc.)
+    sents = [s.strip() for s in re.split(r"[.?!]+", q_delex) if s.strip()]
+    final_q = sents[-1] if sents else q_delex
+    final_words = [w for w in re.findall(r"[A-Za-z0-9_]+", final_q) if w.lower() not in STOP_FILLER]
+
+    # 2. Local 3-word relational window around every typed slot (CUR_i, PCT_i, VAL_i)
+    toks = re.findall(r"[A-Za-z0-9_]+", q_delex)
+    slot_windows: list[str] = list()
+    for i, tk in enumerate(toks):
+        if tk.startswith(("CUR_", "PCT_", "VAL_")):
+            left_w = [w for w in toks[max(0, i - 3) : i] if w.lower() not in STOP_FILLER and not w.startswith(("CUR_", "PCT_", "VAL_"))][-2:]
+            right_w = [w for w in toks[i + 1 : min(len(toks), i + 4)] if w.lower() not in STOP_FILLER and not w.startswith(("CUR_", "PCT_", "VAL_"))][:2]
+            slot_windows.extend(left_w + [tk] + right_w)
+
+    cue = " ".join(slot_windows + final_words).strip()
+    return cue if cue else q_delex
+
+
 def send_cmd(proc: subprocess.Popen, cmd: str) -> dict:
     proc.stdin.write(cmd + "\n")
     proc.stdin.flush()
@@ -346,9 +371,10 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
         gold_num = gold_m.group(1).replace(",", "").strip() if gold_m else ""
 
         q_delex, q_slots = delex_typed(q)
+        q_cue = extract_operator_cue(q_delex)
         q_slot_set = set(q_slots.keys())
         q_cwords = content_words(q_delex)
-        ids = [min(i, vocab_cap - 1) for i in tok.encode(q_delex, add_special_tokens=False)]
+        ids = [min(i, vocab_cap - 1) for i in tok.encode(q_cue, add_special_tokens=False)]
         t0 = time.perf_counter()
         res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, ids)))
 
@@ -406,9 +432,10 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
         # via causal feedforward + spinor backaction (`SCORE reasoning`)
         valid_cands.sort(key=lambda x: x[0], reverse=True)
         for _, cand_code, cand_num, jacc in valid_cands[:16]:
-            seq_txt = f"User: {q_delex}\nAssistant:\n{cand_code}"
+            seq_txt = f"User: {q_cue}\nAssistant:\n{cand_code}"
             s_ids = [min(i, vocab_cap - 1) for i in tok.encode(seq_txt, add_special_tokens=False)]
             sc_res = send_cmd(proc, "SCORE reasoning " + " ".join(map(str, s_ids)))
+
             ppl = float(sc_res.get("ppl", 1e9))
             w_vote = (1.0 / max(1.0, ppl)) * (0.25 + jacc)
             votes[cand_num] += w_vote

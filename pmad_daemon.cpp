@@ -137,6 +137,55 @@ int main(int argc, char** argv) {
             it->second->episode_bank.clear();
             it->second->tok_to_episodes.clear();
             std::cout << "{\"status\":\"ok\",\"cmd\":\"CLEAR_EPISODES\",\"name\":\"" << name << "\"}\n" << std::flush;
+       } else if (cmd == "DISTILL_BATCH") {
+            // Format: DISTILL_BATCH <name> <scale> <n_triples> <u0> <v0> <w0> ... | <n_seq> <t0> <t1> ... <top1_0> <top1_1> ...
+            std::string name;
+            double scale = 4.0;
+            int n_triples = 0;
+            iss >> name >> scale >> n_triples;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            auto& c = *it->second;
+            for (int i = 0; i < n_triples; ++i) {
+                int u = 0, v = 0;
+                double prob = 0.0;
+                iss >> u >> v >> prob;
+                if (u >= 0 && u < c.V && v >= 0 && v < c.V && prob > 1e-5) {
+                    double w_add = prob * scale;
+                    uint64_t key = (static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(v);
+                    c.online_bigrams[key] += w_add;
+                    c.word_total_out[u] += w_add;
+                    c.p_uni[v] += prob / static_cast<double>(std::max(100000, c.V));
+                }
+            }
+            std::string sep;
+            int n_seq = 0;
+            if ((iss >> sep >> n_seq) && sep == "|" && n_seq > 0) {
+                std::vector<int> seq_u(n_seq), seq_top1(n_seq);
+                for (int i = 0; i < n_seq; ++i) iss >> seq_u[i];
+                for (int i = 0; i < n_seq; ++i) iss >> seq_top1[i];
+                for (int pos = 2; pos < n_seq; ++pos) {
+                    int v1 = seq_top1[pos];
+                    if (v1 < 0 || v1 >= c.V) continue;
+                    uint32_t h3 = static_cast<uint32_t>(seq_u[pos]) * 2654435761u;
+                    h3 = (h3 * 1315423911u) ^ (static_cast<uint32_t>(seq_u[pos - 1]) * 2246822519u + 2u);
+                    h3 = (h3 * 1315423911u) ^ (static_cast<uint32_t>(seq_u[pos - 2]) * 2246822519u + 3u);
+                    c.record_basin(static_cast<int>(h3 & (pmad::PMADCartridge::NGRAM_BASINS - 1)), v1);
+                    if (pos >= 3) {
+                        uint32_t h4 = (h3 * 1315423911u) ^ (static_cast<uint32_t>(seq_u[pos - 3]) * 2246822519u + 4u);
+                        c.record_basin(static_cast<int>(h4 & (pmad::PMADCartridge::NGRAM_BASINS - 1)), v1);
+                    }
+                }
+            }
+            // Periodically merge online_bigrams into CSR so hash map stays tiny (< 5 MB)
+            if (c.online_bigrams.size() >= 65536) {
+                c.flush_online_to_csr(64);
+            }
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"DISTILL_BATCH\"}\n" << std::flush;
+
         } else if (cmd == "SAVE") {
             std::string name, path;
             iss >> name >> path;
@@ -292,10 +341,6 @@ int main(int argc, char** argv) {
                                                         const std::vector<int>& prompt_toks,
                                                         const std::vector<int>& gen_so_far,
                                                         std::unordered_map<int, double>& scores_out) {
-                const int H_harm = 4;
-                double harm_w[4] = {1.0, 0.5, 1.0 / 3.0, 0.25};
-                double hw_sum = harm_w[0] + harm_w[1] + harm_w[2] + harm_w[3];
-                for (int h = 0; h < H_harm; ++h) harm_w[h] /= hw_sum;
 
                 // Keep original question anchor + most recent 16 generated tokens
                 std::vector<int> anchored_ctx = prompt_toks;
@@ -306,6 +351,18 @@ int main(int argc, char** argv) {
                     const auto& cart = *kv.second;
                     double w_cart = cart_weight[kv.first];
                     if (w_cart < 1e-4 || cart.episode_bank.empty()) continue;
+                    
+                    // Self-tuning harmonic resolution & logarithmic relaxation budget with early convergence exit
+                    const size_t P_bank = cart.episode_bank.size();
+                    const int H_harm = std::min(8, std::max(4, static_cast<int>(2.0 + std::log10(std::max<size_t>(10, P_bank)))));
+                    const int max_rsteps = std::min(24, std::max(8, static_cast<int>(6.0 + 2.0 * std::log2(std::max<size_t>(2, P_bank)))));
+                    double harm_w[8] = {0.0};
+                    double hw_sum = 0.0;
+                    for (int h = 0; h < H_harm; ++h) {
+                        harm_w[h] = 1.0 / static_cast<double>(h + 1);
+                        hw_sum += harm_w[h];
+                    }
+                    for (int h = 0; h < H_harm; ++h) harm_w[h] /= hw_sum;
 
                     const int N_sp = cart.N_spin;
                     const double inv_N = 1.0 / static_cast<double>(N_sp);
@@ -344,16 +401,15 @@ int main(int argc, char** argv) {
                         chain_scores[ci] = (best_run > 0) ? (2.0 * static_cast<double>(best_run) / denom) : 0.0;
                     }
 
-                    // 8 fast annealed relaxation steps over top-96 candidate attractors (<1.5 ms)
+                    // Dynamic annealed relaxation steps over candidate attractors
                     double beta = 28.0;
-                    for (int rstep = 0; rstep < 8; ++rstep) {
+                    for (int rstep = 0; rstep < max_rsteps; ++rstep) {
                         double max_s = -1e30;
                         for (size_t ci = 0; ci < C_sz; ++ci) {
                             uint32_t p = cand_eps[ci];
                             const auto& attr = cart.episode_bank[p].attr_spin;
                             if (static_cast<int>(attr.size()) < N_sp) continue;
-                            double zr[4] = {0.0, 0.0, 0.0, 0.0};
-                            double zi[4] = {0.0, 0.0, 0.0, 0.0};
+                            double zr[8] = {0.0}, zi[8] = {0.0};
                             for (int j = 0; j < N_sp; ++j) {
                                 pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(attr[j]));
                                 double c1 = dq.w;
@@ -382,16 +438,24 @@ int main(int argc, char** argv) {
                             pi_sum += pi_p[ci];
                         }
                         for (size_t ci = 0; ci < C_sz; ++ci) pi_p[ci] /= std::max(1e-12, pi_sum);
+
+                        double max_shift = 0.0;
                         for (size_t ci = 0; ci < C_sz; ++ci) {
                             if (pi_p[ci] < 0.05) continue;
                             const auto& attr = cart.episode_bank[cand_eps[ci]].attr_spin;
                             double step_alpha = std::min(0.45, 0.25 * pi_p[ci]);
                             for (int j = 0; j < N_sp; ++j) {
+                                pmad::Quat old_q = phi_q[j];
                                 phi_q[j] = pmad::q_slerp_lin(phi_q[j], attr[j], step_alpha);
+                                double dq_shift = std::abs(phi_q[j].w - old_q.w) + std::abs(phi_q[j].x - old_q.x) +
+                                                  std::abs(phi_q[j].y - old_q.y) + std::abs(phi_q[j].z - old_q.z);
+                                max_shift = std::max(max_shift, dq_shift);
                             }
                         }
-                        beta *= 1.25;
+                        if (max_shift < 1e-4) break; // Early exit once phase trajectory locks onto attractor
+                        beta = std::min(250.0, beta * 1.25);
                     }
+
 
                     // Causal Left-to-Right Order Alignment
                     for (size_t ci = 0; ci < C_sz; ++ci) {

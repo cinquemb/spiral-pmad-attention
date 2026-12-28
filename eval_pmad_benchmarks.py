@@ -299,26 +299,63 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         subset = [ds[i] for i in range(0, len(ds), step)][:n_samples]
 
     letters = ["A", "B", "C", "D"]
+    null_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode("Answer:", add_special_tokens=False)]
     correct = 0
     latencies = []
     for idx, row in enumerate(subset):
         q = row["question"].strip()
         choices = row["choices"]
         gold = letters[int(row["answer"])]
+
         t0 = time.perf_counter()
+        # Zero-shot episodic retrieval: retrieve top-1 nearest auxiliary_train Q&A episode
+        # via FUNCTOR_MAP to prime the 1024-gram Kuramoto associative induction head
+        q_only_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"Question: {q}", add_special_tokens=False)]
+        fm_res = send_cmd(proc, "FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids))).get("matches") or []
+        ep_ctx = ""
+        for m_ep in fm_res[:1]:
+            ep_toks = m_ep.get("tokens") or []
+            if ep_toks:
+                ep_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
+                if ep_dec:
+                    ep_ctx = ep_dec + "\n\n"
+                    break
+
+        q_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"{ep_ctx}Question: {q}\nAnswer:", add_special_tokens=False)]
+
+        scores = []
         ppls = []
         for ch_txt in choices:
-            full_seq = f"Question: {q}\nAnswer: {ch_txt.strip()}"
-            ids = [min(i, vocab_cap - 1) for i in tok.encode(full_seq, add_special_tokens=False)]
-            if len(ids) < 2:
-                ids.append(0)
-            res = send_cmd(proc, "SCORE reasoning " + " ".join(map(str, ids)))
-            ppls.append(float(res.get("ppl", 1e9)))
+            ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(" " + ch_txt.strip(), add_special_tokens=False)]
+            if not ch_ids:
+                ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(ch_txt.strip(), add_special_tokens=False)]
+            if not ch_ids:
+                ch_ids = [0]
+
+            full_ids = q_pref_ids + ch_ids
+            null_ids = null_pref_ids + ch_ids
+            if len(full_ids) < 2:
+                full_ids.append(0)
+            if len(null_ids) < 2:
+                null_ids.append(0)
+
+            res_cond = send_cmd(proc, "SCORE reasoning-mmlu " + " ".join(map(str, full_ids)))
+            res_null = send_cmd(proc, "SCORE reasoning-mmlu " + " ".join(map(str, null_ids)))
+
+            ppl_c = float(res_cond.get("ppl", 1e9))
+            ppl_n = float(res_null.get("ppl", 1e9))
+            nll_c = math.log(max(1e-12, ppl_c)) * max(1, len(full_ids) - 1)
+            nll_n = math.log(max(1e-12, ppl_n)) * max(1, len(null_ids) - 1)
+
+            pmi_score = -(nll_c - 0.85 * nll_n) / max(1, len(ch_ids))
+            scores.append(pmi_score)
+            ppls.append(round(ppl_c, 1))
+
         latencies.append((time.perf_counter() - t0) * 1000.0)
-        best_i = min(range(4), key=lambda i: ppls[i])
+        best_i = max(range(4), key=lambda i: scores[i])
         pred = letters[best_i]
         if idx < 3:
-            print(f"  [MMLU sample {idx+1}] gold={gold} pred={pred} ppls={[round(x, 1) for x in ppls]}")
+            print(f"  [MMLU sample {idx+1}] gold={gold} pred={pred} pmi={[round(x, 2) for x in scores]} ppls={ppls}")
         if pred == gold:
             correct += 1
 
@@ -442,7 +479,7 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
             s_cw = content_words(s_cue)
             stateful_cue = " | ".join(running_prefix + [s_cue])
             s_ids = [min(i, vocab_cap - 1) for i in tok.encode(stateful_cue, add_special_tokens=False)]
-            s_res = send_cmd(proc, "FUNCTOR_MAP reasoning-stepwise " + " ".join(map(str, s_ids)))
+            s_res = send_cmd(proc, "FUNCTOR_MAP reasoning-gsm8k-stepwise " + " ".join(map(str, s_ids)))
 
             st_votes: Counter = Counter()
             best_st_line: dict[float, tuple[float, str, float]] = dict()
@@ -492,7 +529,7 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
             for base_w, py_ln, nv_r, jacc in step_cands[:8]:
                 sc_txt = f"User: {stateful_cue}\nAssistant:\n{py_ln}"
                 sc_ids = [min(i, vocab_cap - 1) for i in tok.encode(sc_txt, add_special_tokens=False)]
-                sc_out = send_cmd(proc, "SCORE reasoning-stepwise " + " ".join(map(str, sc_ids)))
+                sc_out = send_cmd(proc, "SCORE reasoning-gsm8k-stepwise " + " ".join(map(str, sc_ids)))
                 ppl_s = float(sc_out.get("ppl", 1e9))
                 tot_w = base_w * (1.0 / max(1.0, ppl_s))
                 st_votes[nv_r] += tot_w
@@ -528,7 +565,7 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
             q_slot_set = set(q_slots.keys())
             q_cwords = content_words(q_tagged)
             ids = [min(i, vocab_cap - 1) for i in tok.encode(q_cue, add_special_tokens=False)]
-            res = send_cmd(proc, "FUNCTOR_MAP reasoning " + " ".join(map(str, ids)))
+            res = send_cmd(proc, "FUNCTOR_MAP reasoning-gsm8k " + " ".join(map(str, ids)))
 
             votes: Counter = Counter()
             best_code_for_ans: dict[str, tuple[float, str]] = dict()
@@ -579,7 +616,7 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
             for _, cand_code, cand_num, jacc in valid_cands[:16]:
                 seq_txt = f"User: {q_cue}\nAssistant:\n{cand_code}"
                 s_ids = [min(i, vocab_cap - 1) for i in tok.encode(seq_txt, add_special_tokens=False)]
-                sc_res = send_cmd(proc, "SCORE reasoning " + " ".join(map(str, s_ids)))
+                sc_res = send_cmd(proc, "SCORE reasoning-gsm8k " + " ".join(map(str, s_ids)))
                 ppl = float(sc_res.get("ppl", 1e9))
                 w_vote = (1.0 / max(1.0, ppl)) * (0.25 + jacc)
                 votes[cand_num] += w_vote

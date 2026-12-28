@@ -54,6 +54,27 @@ def send_cmd(proc: subprocess.Popen, cmd: str) -> dict:
         raise RuntimeError("pmad_daemon exited unexpectedly")
     return json.loads(line)
 
+def run_lean_with_killpg(cmd_list: list[str], cwd: str, timeout_s: float) -> tuple[int, str]:
+    import signal
+    p = subprocess.Popen(
+        cmd_list,
+        cwd=cwd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+    )
+    try:
+        out, err = p.communicate(timeout=timeout_s)
+        return p.returncode, (out + "\n" + err)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        p.wait()
+        return -9, "TIMEOUT"
+
 
 def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, max_tokens: int) -> dict:
     import heapq
@@ -98,7 +119,7 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
     verified = 0
     latencies = []
     LEAF_FALLBACKS = [
-        "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num", "aesop",
+        "simp", "ring", "linarith", "nlinarith", "positivity", "omega", "norm_num",
         "exact Finset.sum_nonneg (fun i _ => mul_self_nonneg _)",
         "exact Finset.sum_nonneg (fun i _ => sq_nonneg _)",
         "apply Finset.sum_congr rfl; intro i _; ring",
@@ -135,8 +156,9 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
                 tf.write(in_scope_prefix + "\n\n".join(blocks) + "\n")
                 tmp_p = tf.name
             try:
-                chk = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_p)], cwd=lean_dir, capture_output=True, text=True, timeout=120)
-                out_all = (chk.stdout + "\n" + chk.stderr)
+                rc, out_all = run_lean_with_killpg(["lake", "env", "lean", os.path.basename(tmp_p)], lean_dir, timeout_s=30.0)
+                if rc == -9:
+                    return []
                 line_to_idx: dict[int, int] = {}
                 cur_ln = in_scope_prefix.count("\n") + 1
                 for b_i, blk in enumerate(blocks):
@@ -165,8 +187,6 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
                     else:
                         res_list.append((tac, False, ""))
                 return res_list
-            except subprocess.TimeoutExpired:
-                return []
             finally:
                 if os.path.exists(tmp_p):
                     os.remove(tmp_p)
@@ -180,9 +200,9 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
         passed = False
         used_tac = ""
         expansions = 0
-        while pq and expansions < 4 and not passed:
+        while pq and expansions < 2 and not passed:
             _, depth, _, prefix_tacs, cur_goal = heapq.heappop(pq)
-            if depth >= 4:
+            if depth >= 3:
                 continue
             expansions += 1
             cur_prefix = ("\n  ".join(prefix_tacs) + "\n  ") if prefix_tacs else ""
@@ -243,17 +263,14 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
                         tf_v.write(f"{in_scope_prefix}{thm_renamed}\n  {full_tac}\n")
                         tmp_v = tf_v.name
                     try:
-                        chk_v = subprocess.run(["lake", "env", "lean", os.path.basename(tmp_v)], cwd=lean_dir, capture_output=True, text=True, timeout=120)
-                        if chk_v.returncode == 0:
+                        rc_v, _ = run_lean_with_killpg(["lake", "env", "lean", os.path.basename(tmp_v)], lean_dir, timeout_s=25.0)
+                        if rc_v == 0:
                             passed = True
                             used_tac = " ; ".join(full_tac.splitlines())[:65]
                             break
-                    except subprocess.TimeoutExpired:
-                        pass
                     finally:
                         if os.path.exists(tmp_v):
                             os.remove(tmp_v)
-
 
                 if new_goal and new_goal not in visited and new_goal.strip() != "⊢ False":
                     visited.add(new_goal)
@@ -261,14 +278,18 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
                     score = 10.0 * max(1, new_goal.count("⊢")) + 0.05 * len(new_goal) + 1.5 * (depth + 1)
                     heapq.heappush(pq, (score, depth + 1, tie_id, prefix_tacs + [tac], new_goal))
 
-        latencies.append((time.perf_counter() - t0) * 1000.0)
+        elapsed_s = time.perf_counter() - t0
+        latencies.append(elapsed_s * 1000.0)
         if passed:
             verified += 1
-            print(f"  [Lean4 VERIFIED {idx+1}/{len(subset)}] ({mod_name}) via `{used_tac}`")
+            print(f"  [Lean4 VERIFIED {idx+1}/{len(subset)}] ({mod_name}) via `{used_tac}` ({elapsed_s:.1f}s)", flush=True)
+        else:
+            print(f"  [Lean4 {idx+1}/{len(subset)}] ({mod_name}) -> unsolved ({elapsed_s:.1f}s)", flush=True)
 
     acc = 100.0 * verified / max(1, len(subset))
     avg_ms = sum(latencies) / max(1, len(latencies))
     return {"task": "Lean4-Tactic", "n": len(subset), "verified": verified, "pass_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
+
 
 def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) -> dict:
     from datasets import load_dataset

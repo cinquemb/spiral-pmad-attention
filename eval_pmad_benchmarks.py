@@ -298,6 +298,53 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         step = max(1, len(ds) // max(1, n_samples))
         subset = [ds[i] for i in range(0, len(ds), step)][:n_samples]
 
+    inc_re = re.compile(
+        r"\b(more than|in total|altogether|combined|plus|add|added|more|per|each|every|times|multipl\w*|increas\w*|earn\w*|sell\w*|sold|makes?|buy\w*|bought|puts?|gain\w*|both)\b",
+        re.IGNORECASE,
+    )
+    dec_re = re.compile(
+        r"\b(less than|fewer than|minus|subtract\w*|eat\w*|ate|use\w*|used|spend\w*|spent|left|remain\w*|split\w*|divid\w*|los[et]\w*|lost|gave|give\w*|shar\w*|off|discount\w*|reduc\w*|decreas\w*)\b",
+        re.IGNORECASE,
+    )
+    num_re = re.compile(
+        r"(?P<cur>\$\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+        r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
+        r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
+    )
+
+    def delex_q_and_choices(q_raw: str, ch_list: list[str]) -> tuple[str, list[str]]:
+        if not num_re.search(q_raw):
+            return f"Question: {q_raw.strip()}", [c.strip() for c in ch_list]
+        c_i = p_i = v_i = 0
+        q_num_to_slot: dict[str, str] = {}
+        def repl_q(m):
+            nonlocal c_i, p_i, v_i
+            raw_s = m.group(0).replace("$", "").replace("%", "").replace(",", "").strip()
+            if m.group("cur"):
+                nm = f"CUR_{c_i}"; c_i += 1
+            elif m.group("pct"):
+                nm = f"PCT_{p_i}"; p_i += 1
+            else:
+                nm = f"VAL_{v_i}"; v_i += 1
+            q_num_to_slot.setdefault(raw_s, nm)
+            return nm
+        q_d = num_re.sub(repl_q, q_raw.strip())
+        tags = []
+        if inc_re.search(q_raw):
+            tags.append("OP_INC")
+        if dec_re.search(q_raw):
+            tags.append("OP_DEC")
+        pref = (" ".join(tags) + " ") if tags else ""
+        # Only substitute numbers in choices that match a question slot; keep distinct computed numbers intact!
+        ch_d = []
+        for ch in ch_list:
+            def repl_c(m):
+                raw_c = m.group(0).replace("$", "").replace("%", "").replace(",", "").strip()
+                return q_num_to_slot.get(raw_c, m.group(0))
+            ch_d.append(num_re.sub(repl_c, ch.strip()))
+        return f"{pref}Question: {q_d}", ch_d
+
+
     letters = ["A", "B", "C", "D"]
     null_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode("Answer:", add_special_tokens=False)]
     correct = 0
@@ -308,9 +355,8 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         gold = letters[int(row["answer"])]
 
         t0 = time.perf_counter()
-        # Zero-shot episodic retrieval: retrieve top-1 nearest auxiliary_train Q&A episode
-        # via FUNCTOR_MAP to prime the 1024-gram Kuramoto associative induction head
-        q_only_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"Question: {q}", add_special_tokens=False)]
+        q_fmt, choices_fmt = delex_q_and_choices(q, choices)
+        q_only_ids = [min(i, vocab_cap - 1) for i in tok.encode(q_fmt, add_special_tokens=False)]
         fm_res = send_cmd(proc, "FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids))).get("matches") or []
         ep_ctx = ""
         for m_ep in fm_res[:1]:
@@ -321,14 +367,14 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
                     ep_ctx = ep_dec + "\n\n"
                     break
 
-        q_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"{ep_ctx}Question: {q}\nAnswer:", add_special_tokens=False)]
+        q_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"{ep_ctx}{q_fmt}\nAnswer:", add_special_tokens=False)]
 
         scores = []
         ppls = []
-        for ch_txt in choices:
-            ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(" " + ch_txt.strip(), add_special_tokens=False)]
+        for ch_txt in choices_fmt:
+            ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(" " + ch_txt, add_special_tokens=False)]
             if not ch_ids:
-                ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(ch_txt.strip(), add_special_tokens=False)]
+                ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(ch_txt, add_special_tokens=False)]
             if not ch_ids:
                 ch_ids = [0]
 

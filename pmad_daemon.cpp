@@ -137,6 +137,35 @@ int main(int argc, char** argv) {
             it->second->episode_bank.clear();
             it->second->tok_to_episodes.clear();
             std::cout << "{\"status\":\"ok\",\"cmd\":\"CLEAR_EPISODES\",\"name\":\"" << name << "\"}\n" << std::flush;
+        } else if (cmd == "LEARN_STREAM") {
+            std::string name;
+            iss >> name;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::vector<int> toks;
+            int id = 0;
+            while (iss >> id) toks.push_back(id);
+            it->second->ingest_tokens(toks, 1.0, false);
+            if (it->second->online_bigrams.size() >= 65536) {
+                it->second->flush_online_to_csr(128);
+            }
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"LEARN_STREAM\"}\n" << std::flush;
+        } else if (cmd == "MERGE") {
+            std::string dst_name, src_name;
+            iss >> dst_name >> src_name;
+            auto it_d = cartridges.find(dst_name);
+            auto it_s = cartridges.find(src_name);
+            if (it_d == cartridges.end() || it_s == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            it_d->second->merge_from(*it_s->second);
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"MERGE\",\"dst\":\"" << dst_name
+                      << "\",\"src\":\"" << src_name << "\"}\n" << std::flush;
+
        } else if (cmd == "DISTILL_BATCH") {
             // Format: DISTILL_BATCH <name> <scale> <n_triples> <u0> <v0> <w0> ... | <n_seq> <t0> <t1> ... <top1_0> <top1_1> ...
             std::string name;

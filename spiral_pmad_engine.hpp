@@ -357,7 +357,7 @@ struct PMADCartridge {
         word_spin.resize(static_cast<size_t>(V) * N_spin);
         for (int v = 0; v < V; ++v) {
             for (int j = 0; j < N_spin; ++j) {
-                int hm = (j % 16) + 1;
+                int hm = j + 1;
                 double theta = 2.0 * M_PI * static_cast<double>(hm * ((v * 2654435761u) % 4096)) / 4096.0 +
                                0.35 * std::sin(0.7 * v + 0.3 * j);
                 double ax = std::sin(1.3 * v + 0.5 * j);
@@ -478,11 +478,15 @@ struct PMADCartridge {
     }
 
     void record_basin(int b_idx, int v) {
-        if (ng_tot_cnt[b_idx] < 65000) ng_tot_cnt[b_idx]++;
         size_t base = static_cast<size_t>(b_idx) * BASIN_K;
+        if (ng_tot_cnt[b_idx] >= 60000) {
+            ng_tot_cnt[b_idx] >>= 1;
+            for (int r = 0; r < BASIN_K; ++r) ng_cnt[base + r] >>= 1;
+        }
+        ng_tot_cnt[b_idx]++;
         for (int r = 0; r < BASIN_K; ++r) {
             if (ng_tok[base + r] == v) {
-                if (ng_cnt[base + r] < 65000) ng_cnt[base + r]++;
+                ng_cnt[base + r]++;
                 while (r > 0 && ng_cnt[base + r] > ng_cnt[base + r - 1]) {
                     std::swap(ng_tok[base + r], ng_tok[base + r - 1]);
                     std::swap(ng_cnt[base + r], ng_cnt[base + r - 1]);
@@ -506,6 +510,7 @@ struct PMADCartridge {
             ng_cnt[last] = 1;
         }
     }
+
 
     void route_top2_experts(const std::vector<Quat>& ctx_q, int& e1, int& e2, double& pi1, double& pi2) const {
         int best1 = 0, best2 = 1;
@@ -662,7 +667,7 @@ struct PMADCartridge {
         for (int v = 0; v < V; ++v) p_uni[v] = uni[v] / tot_u;
     }
 
-    void ingest_tokens(const std::vector<int>& tokens, double boost_weight = 1.0) {
+    void ingest_tokens(const std::vector<int>& tokens, double boost_weight = 1.0, bool store_episode = true)  {
         if (tokens.size() < 2) return;
 
         std::vector<Quat> exp_sb_sum(N_EXP * N_spin, {0.0, 0.0, 0.0, 0.0});
@@ -850,7 +855,7 @@ struct PMADCartridge {
         }
         
         
-        if (tokens.size() >= 8 && tokens.size() <= 2048) {
+        if (store_episode && tokens.size() >= 8 && tokens.size() <= 2048) {
             int colon_tok = tokens[1];
             size_t ans_start = std::min<size_t>(12, tokens.size() / 3);
             for (size_t i = 2; i + 1 < tokens.size(); ++i) {
@@ -886,6 +891,65 @@ struct PMADCartridge {
         //rebuild_quotient_classes();
         //rebuild_hub_roles();
     }
+
+ // Merges another shard cartridge (same V and N_spin) via geodesic quaternion averaging
+ // and additive bigram / n-gram heavy-hitter accumulation.
+ void merge_from(const PMADCartridge& other) {
+     if (other.V != V || other.N_spin != N_spin) return;
+
+     // 1. Geodesic SLERP merge of word_spin weighted by token out-degree
+     for (int v = 0; v < V; ++v) {
+         double w_self = word_total_out[v] + 1.0;
+         double w_oth  = other.word_total_out[v];
+         if (w_oth <= 0.0) continue;
+         double alpha = w_oth / (w_self + w_oth);
+         Quat* dst = &word_spin[static_cast<size_t>(v) * N_spin];
+         const Quat* src = &other.word_spin[static_cast<size_t>(v) * N_spin];
+         for (int j = 0; j < N_spin; ++j) {
+             dst[j] = q_slerp_lin(dst[j], src[j], alpha);
+         }
+         word_total_out[v] += w_oth;
+     }
+
+     // 2. Merge expert_spin & sideband rotors
+     for (size_t i = 0; i < expert_spin.size() && i < other.expert_spin.size(); ++i) {
+         expert_spin[i] = q_slerp_lin(expert_spin[i], other.expert_spin[i], 0.5);
+     }
+     for (size_t i = 0; i < sideband_rot.size() && i < other.sideband_rot.size(); ++i) {
+         sideband_rot[i] = q_slerp_lin(sideband_rot[i], other.sideband_rot[i], 0.5);
+     }
+     for (size_t i = 0; i < exp_sb_rot.size() && i < other.exp_sb_rot.size(); ++i) {
+         exp_sb_rot[i] = q_slerp_lin(exp_sb_rot[i], other.exp_sb_rot[i], 0.5);
+     }
+     for (size_t i = 0; i < skip_sb_rot.size() && i < other.skip_sb_rot.size(); ++i) {
+         skip_sb_rot[i] = q_slerp_lin(skip_sb_rot[i], other.skip_sb_rot[i], 0.5);
+     }
+
+     // 3. Merge CSR bigrams into online_bigrams
+     for (int u = 0; u < V; ++u) {
+         for (uint32_t idx = other.adj_row_ptr[u]; idx < other.adj_row_ptr[u + 1]; ++idx) {
+             int v = other.adj_tok[idx];
+             double w = other.adj_weight[idx];
+             uint64_t key = (static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(v);
+             online_bigrams[key] += w;
+             if (idx < other.exp_edge_mask.size()) online_edge_exp[key] |= other.exp_edge_mask[idx];
+         }
+     }
+     flush_online_to_csr(128);
+
+     // 4. Merge 3..5-gram heavy-hitter basins
+     for (size_t b = 0; b < NGRAM_BASINS; ++b) {
+         if (other.ng_tot_cnt[b] == 0) continue;
+         size_t base = b * BASIN_K;
+         for (int r = 0; r < BASIN_K; ++r) {
+             int tok = other.ng_tok[base + r];
+             uint16_t cnt = other.ng_cnt[base + r];
+             if (tok < 0 || cnt == 0) break;
+             int reps = std::min<int>(8, std::max<int>(1, cnt / 4));
+             for (int k = 0; k < reps; ++k) record_basin(static_cast<int>(b), tok);
+         }
+     }
+ }
 
 
 

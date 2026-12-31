@@ -104,7 +104,7 @@ def main():
             ans_txt = row["choices"][int(row["answer"])].strip()
             
 
-            ep = delex_fn(ans_txt)
+            #ep = delex_fn(ans_txt)
             ep = delex_fn(f"Question: {q}\nAnswer: {ans_txt}") + "\n\n"
             ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]
             if 1 <= len(ids):

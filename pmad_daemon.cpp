@@ -186,10 +186,14 @@ int main(int argc, char** argv) {
                 for (size_t i = 2; i + 1 < toks.size(); ++i) {
                     if (toks[i] == colon_tok) { q_end = i + 1; break; }
                 }
-                ep.attr_spin = c.compute_cue_spinor(toks.data(), q_end);
                 // Store FULL Question + Answer tokens so tok_to_episodes indexes Question keywords
                 // AND ep_ctx provides a complete 1-shot Q&A example!
                 ep.tokens.reserve(toks.size());
+                
+                auto raw_cue = c.compute_cue_spinor(toks.data(), q_end);
+                ep.attr_spin.resize(raw_cue.size());
+                for (size_t j = 0; j < raw_cue.size(); ++j) ep.attr_spin[j] = pmad::q_to_16(raw_cue[j]);
+
                 for (int tk : toks) ep.tokens.push_back(std::max(0, std::min(c.V - 1, tk)));
 
                 if (c.episode_bank.size() >= 200000) {
@@ -486,7 +490,7 @@ int main(int argc, char** argv) {
                             if (static_cast<int>(attr.size()) < N_sp) continue;
                             double zr[8] = {0.0}, zi[8] = {0.0};
                             for (int j = 0; j < N_sp; ++j) {
-                                pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(attr[j]));
+                              pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(pmad::q_from_16(attr[j])));
                                 double c1 = dq.w;
                                 double s1 = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
                                 double ch = c1, sh = s1;
@@ -521,7 +525,8 @@ int main(int argc, char** argv) {
                             double step_alpha = std::min(0.45, 0.25 * pi_p[ci]);
                             for (int j = 0; j < N_sp; ++j) {
                                 pmad::Quat old_q = phi_q[j];
-                                phi_q[j] = pmad::q_slerp_lin(phi_q[j], attr[j], step_alpha);
+                                phi_q[j] = pmad::q_slerp_lin(phi_q[j], pmad::q_from_16(attr[j]), step_alpha);
+
                                 double dq_shift = std::abs(phi_q[j].w - old_q.w) + std::abs(phi_q[j].x - old_q.x) +
                                                   std::abs(phi_q[j].y - old_q.y) + std::abs(phi_q[j].z - old_q.z);
                                 max_shift = std::max(max_shift, dq_shift);

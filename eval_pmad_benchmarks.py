@@ -309,7 +309,7 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             rng.shuffle(by_subj[s])
 
         subset = []
-        round_idx = 0
+        round_idx = 5
         while len(subset) < min(n_samples, len(ds)):
             added_any = False
             for s in subjects:

@@ -857,7 +857,7 @@ struct PMADCartridge {
         
         if (store_episode && tokens.size() >= 8 && tokens.size() <= 2048) {
             int colon_tok = tokens[1];
-            size_t ans_start = std::min<size_t>(12, tokens.size() / 3);
+            size_t ans_start = 0;//std::min<size_t>(12, tokens.size() / 3);
             for (size_t i = 2; i + 1 < tokens.size(); ++i) {
                 if (tokens[i] == colon_tok) { ans_start = i + 1; break; }
             }
@@ -1270,7 +1270,7 @@ struct PMADCartridge {
             double w = adj_weight[idx];
             // bench_12: State-routed generator affinity boost when active MoE expert matches edge mask
             if (idx < exp_edge_mask.size() && (exp_edge_mask[idx] & active_exp_bit)) {
-                w *= (.1 * pi1);
+                w *= (1.15 * pi1);
             }
             auto it_on = online_bigrams.find((static_cast<uint64_t>(u) << 32) | static_cast<uint32_t>(v));
             if (it_on != online_bigrams.end()) w += it_on->second;

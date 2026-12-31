@@ -15,6 +15,42 @@ import time
 from concurrent.futures import ProcessPoolExecutor
 from datasets import load_dataset
 from transformers import AutoTokenizer
+import re
+
+INC_CUES = re.compile(
+    r"\b(more than|in total|altogether|combined|plus|add|added|more|per|each|every|times|multipl\w*|increas\w*|earn\w*|sell\w*|sold|makes?|buy\w*|bought|puts?|gain\w*|both)\b",
+    re.IGNORECASE,
+)
+DEC_CUES = re.compile(
+    r"\b(less than|fewer than|minus|subtract\w*|eat\w*|ate|use\w*|used|spend\w*|spent|left|remain\w*|split\w*|divid\w*|los[et]\w*|lost|gave|give\w*|shar\w*|off|discount\w*|reduc\w*|decreas\w*)\b",
+    re.IGNORECASE,
+)
+TOK_PAT = re.compile(
+    r"(?P<cur>\$\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)"
+    r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
+    r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
+)
+
+def delex_fineweb_doc(txt: str) -> str:
+    txt_s = txt.strip()
+    if not txt_s or not TOK_PAT.search(txt_s):
+        return txt_s
+    c_i = p_i = v_i = 0
+    def repl_t(m):
+        nonlocal c_i, p_i, v_i
+        if m.group("cur"):
+            nm = f"CUR_{c_i}"; c_i += 1; return nm
+        if m.group("pct"):
+            nm = f"PCT_{p_i}"; p_i += 1; return nm
+        nm = f"VAL_{v_i}"; v_i += 1; return nm
+    delex = TOK_PAT.sub(repl_t, txt_s)
+    tags = []
+    if INC_CUES.search(txt_s):
+        tags.append("OP_INC")
+    if DEC_CUES.search(txt_s):
+        tags.append("OP_DEC")
+    prefix = (" ".join(tags) + " ") if tags else ""
+    return prefix + delex
 
 def worker_ingest(worker_id: int, num_workers: int, target_tokens: int,
                   daemon_bin: str, base_cart: str, out_shard: str,
@@ -41,6 +77,7 @@ def worker_ingest(worker_id: int, num_workers: int, target_tokens: int,
     buf = []
     for row in ds_shard:
         txt = (row.get("text") or "").strip()
+        txt = delex_fineweb_doc(txt)
         if not txt:
             continue
         ids = [min(t, vocab_cap - 1) for t in tok.encode(txt, add_special_tokens=False)]

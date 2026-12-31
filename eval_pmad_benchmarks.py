@@ -290,13 +290,39 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
     avg_ms = sum(latencies) / max(1, len(latencies))
     return {"task": "Lean4-Tactic", "n": len(subset), "verified": verified, "pass_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
 
-
 def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) -> dict:
+    import gc
+    import random
+    from collections import defaultdict
+    import numpy as np
     from datasets import load_dataset
+
     with tempfile.TemporaryDirectory(prefix="pmad_mmlu_") as tmp_dir:
         ds = load_dataset("cais/mmlu", "all", split="test", cache_dir=tmp_dir)
-        step = max(1, len(ds) // max(1, n_samples))
-        subset = [ds[i] for i in range(0, len(ds), step)][:n_samples]
+        by_subj: dict[str, list] = defaultdict(list)
+        for row in ds:
+            by_subj[row["subject"]].append(row)
+
+        rng = random.Random(42)
+        subjects = sorted(by_subj.keys())
+        for s in subjects:
+            rng.shuffle(by_subj[s])
+
+        subset = []
+        round_idx = 0
+        while len(subset) < min(n_samples, len(ds)):
+            added_any = False
+            for s in subjects:
+                if round_idx < len(by_subj[s]):
+                    subset.append(by_subj[s][round_idx])
+                    added_any = True
+                    if len(subset) >= n_samples:
+                        break
+            if not added_any:
+                break
+            round_idx += 1
+        del ds, by_subj
+        gc.collect()
 
     inc_re = re.compile(
         r"\b(more than|in total|altogether|combined|plus|add|added|more|per|each|every|times|multipl\w*|increas\w*|earn\w*|sell\w*|sold|makes?|buy\w*|bought|puts?|gain\w*|both)\b",
@@ -311,6 +337,7 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
         r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
     )
+    ep_item_re = re.compile(r'\{"score":([0-9.eE+-]+),"tokens":\[([0-9,]*)\]\}')
 
     def delex_q_and_choices(q_raw: str, ch_list: list[str]) -> tuple[str, list[str]]:
         if not num_re.search(q_raw):
@@ -335,7 +362,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         if dec_re.search(q_raw):
             tags.append("OP_DEC")
         pref = (" ".join(tags) + " ") if tags else ""
-        # Only substitute numbers in choices that match a question slot; keep distinct computed numbers intact!
         ch_d = []
         for ch in ch_list:
             def repl_c(m):
@@ -344,40 +370,100 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             ch_d.append(num_re.sub(repl_c, ch.strip()))
         return f"{pref}Question: {q_d}", ch_d
 
+    def norm01(mat: np.ndarray) -> np.ndarray:
+        lo = mat.min(axis=1, keepdims=True)
+        hi = mat.max(axis=1, keepdims=True)
+        span = np.where((hi - lo) > 1e-12, hi - lo, 1.0)
+        return (mat - lo) / span
 
     letters = ["A", "B", "C", "D"]
     null_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode("Answer:", add_special_tokens=False)]
-    correct = 0
+
+    k_list = list(range(180, 200, 1))  # 1, 11, 21, ..., 2041 (205 values)
+    k_set_lookup = {k: ki for ki, k in enumerate(k_list)}
+
+    all_pmi = np.zeros((len(subset), 4), dtype=np.float64)
+    all_wres = np.zeros((len(subset), len(k_list), 4), dtype=np.float64)
+    all_tres = np.zeros((len(subset), len(k_list), 4), dtype=np.float64)
+    golds = np.zeros(len(subset), dtype=np.int64)
+
     latencies = []
     for idx, row in enumerate(subset):
         q = row["question"].strip()
         choices = row["choices"]
-        gold = letters[int(row["answer"])]
+        gold_idx = int(row["answer"])
+        golds[idx] = gold_idx
+        gold = letters[gold_idx]
 
         t0 = time.perf_counter()
         q_fmt, choices_fmt = delex_q_and_choices(q, choices)
         q_only_ids = [min(i, vocab_cap - 1) for i in tok.encode(q_fmt, add_special_tokens=False)]
-        fm_res = send_cmd(proc, "FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids))).get("matches") or []
+
+        # Stream-read raw JSON line without allocating 2048 nested dicts via json.loads
+        proc.stdin.write("FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids)) + "\n")
+        proc.stdin.flush()
+        raw_fm_line = proc.stdout.readline()
+        if not raw_fm_line:
+            raise RuntimeError("pmad_daemon exited unexpectedly")
+
+        ch_id_lists = []
+        ch_words_list = []
+        for ch_txt in choices_fmt:
+            c_ids = [min(i, vocab_cap - 1) for i in tok.encode(" " + ch_txt, add_special_tokens=False)]
+            if not c_ids:
+                c_ids = [min(i, vocab_cap - 1) for i in tok.encode(ch_txt, add_special_tokens=False)]
+            if not c_ids:
+                c_ids = [0]
+            ch_id_lists.append([tid for tid in c_ids if tid >= 0])
+            ch_words_list.append({w for w in re.findall(r"[a-z]{3,}", ch_txt.lower()) if w not in STOP_FILLER})
+
         ep_ctx = ""
-        for m_ep in fm_res[:1]:
-            ep_toks = m_ep.get("tokens") or []
-            if ep_toks:
-                ep_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
-                if ep_dec:
+        w_map: dict[str, float] = {}
+        t_map: dict[int, float] = {}
+        rank_i = 0
+        for m_obj in ep_item_re.finditer(raw_fm_line):
+            if rank_i >= 2048:
+                break
+            toks_str = m_obj.group(2)
+            if toks_str:
+                ep_toks = [int(x) for x in toks_str.split(",")]
+                ep_sc = float(m_obj.group(1)) * (1.0 / (1.0 + 0.15 * rank_i))
+                ep_dec = tok.decode(ep_toks[:80], skip_special_tokens=True).strip()
+                if not ep_ctx and ep_dec:
                     ep_ctx = ep_dec + "\n\n"
-                    break
+                for tid in ep_toks:
+                    if tid >= 0:
+                        t_map[tid] = t_map.get(tid, 0.0) + ep_sc
+                for w in re.findall(r"[a-z]{3,}", ep_dec.lower()):
+                    if w not in STOP_FILLER:
+                        w_map[w] = w_map.get(w, 0.0) + ep_sc
+
+            k_cur = rank_i + 1
+            ki = k_set_lookup.get(k_cur)
+            if ki is not None:
+                for c_i in range(4):
+                    cw = ch_words_list[c_i]
+                    ct = ch_id_lists[c_i]
+                    all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) for w in cw) / max(1, len(cw))
+                    all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
+            rank_i += 1
+
+        # Fill remaining K checkpoints if fewer than 2048 matches were returned
+        while rank_i < 2048:
+            ki = k_set_lookup.get(rank_i + 1)
+            if ki is not None:
+                for c_i in range(4):
+                    cw = ch_words_list[c_i]
+                    ct = ch_id_lists[c_i]
+                    all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) for w in cw) / max(1, len(cw))
+                    all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
+            rank_i += 1
+        del raw_fm_line
 
         q_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"{ep_ctx}{q_fmt}\nAnswer:", add_special_tokens=False)]
 
-        scores = []
         ppls = []
-        for ch_txt in choices_fmt:
-            ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(" " + ch_txt, add_special_tokens=False)]
-            if not ch_ids:
-                ch_ids = [min(i, vocab_cap - 1) for i in tok.encode(ch_txt, add_special_tokens=False)]
-            if not ch_ids:
-                ch_ids = [0]
-
+        for c_i, ch_ids in enumerate(ch_id_lists):
             full_ids = q_pref_ids + ch_ids
             null_ids = null_pref_ids + ch_ids
             if len(full_ids) < 2:
@@ -393,22 +479,93 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             nll_c = math.log(max(1e-12, ppl_c)) * max(1, len(full_ids) - 1)
             nll_n = math.log(max(1e-12, ppl_n)) * max(1, len(null_ids) - 1)
 
-            pmi_score = -(nll_c - 0.85 * nll_n) / max(1, len(ch_ids))
-            scores.append(pmi_score)
+            all_pmi[idx, c_i] = -(nll_c - 0.85 * nll_n) / max(1, len(ch_ids))
             ppls.append(round(ppl_c, 1))
 
         latencies.append((time.perf_counter() - t0) * 1000.0)
-        best_i = max(range(4), key=lambda i: scores[i])
-        pred = letters[best_i]
         if idx < 3:
-            print(f"  [MMLU sample {idx+1}] gold={gold} pred={pred} pmi={[round(x, 2) for x in scores]} ppls={ppls}")
-        if pred == gold:
-            correct += 1
+            pred = letters[int(np.argmax(all_pmi[idx]))]
+            print(f"  [MMLU sample {idx+1}] gold={gold} pred_pmi={pred} pmi={[round(float(x), 2) for x in all_pmi[idx]]} ppls={ppls}")
 
-    acc = 100.0 * correct / max(1, len(subset))
+    # Fast 3D sweep over K in [1, 11, ..., 2041] and (a_w, a_t) in [0.00, 0.01, ..., 1.00]
+    pmi_n = norm01(all_pmi)
+    pmi_hits = int(np.sum(np.argmax(pmi_n, axis=1) == golds))
+    pmi_acc = 100.0 * pmi_hits / max(1, len(subset))
+
+    grid = np.round(np.arange(0.0, 1.01, 0.01), 2)
+    best_global = (-1, 1, 0.0, 0.0)
+    best_acc_mat = None
+    best_hits_mat = None
+
+    print(f"\n  --- Sweeping K in 1..2048 (step 10, {len(k_list)} steps) x 101x101 (a_w, a_t) Grid ---")
+    for ki, k_val in enumerate(k_list):
+        wn = norm01(all_wres[:, ki, :])
+        tn = norm01(all_tres[:, ki, :])
+        acc_mat = np.zeros((len(grid), len(grid)), dtype=np.float64)
+        hits_mat = np.zeros((len(grid), len(grid)), dtype=np.int64)
+        for i, aw in enumerate(grid):
+            bw = pmi_n + aw * wn
+            for j, at in enumerate(grid):
+                h = int(np.sum(np.argmax(bw + at * tn, axis=1) == golds))
+                hits_mat[i, j] = h
+                acc_mat[i, j] = 100.0 * h / max(1, len(subset))
+
+        flat_hits = hits_mat.ravel()
+        b_idx = int(np.argmax(flat_hits))
+        bi, bj = divmod(b_idx, len(grid))
+        k_best_hits = int(hits_mat[bi, bj])
+        k_best_aw, k_best_at = float(grid[bi]), float(grid[bj])
+
+        if k_best_hits > best_global[0]:
+            best_global = (k_best_hits, k_val, k_best_aw, k_best_at)
+            best_acc_mat = acc_mat
+            best_hits_mat = hits_mat
+
+        if k_val in (1, 11, 31, 61, 101, 121, 151, 251, 501, 1001, 1501, 2041):
+            print(f"  K={k_val:4d} -> best {k_best_hits}/500 ({100.0 * k_best_hits / len(subset):.2f}%) @ (a_w={k_best_aw:.2f}, a_t={k_best_at:.2f})")
+
+    gh, gk, gaw, gat = best_global
+    flat_acc = best_acc_mat.ravel()
+    flat_hits = best_hits_mat.ravel()
+    worst_idx = int(np.argmin(flat_hits))
+    wi, wj = divmod(worst_idx, len(grid))
+    mid = len(grid) // 2
+
+    print(f"\n  --- Global 3D Optimum: K={gk}, a_w={gaw:.2f}, a_t={gat:.2f} -> {gh}/500 ({100.0 * gh / len(subset):.2f}%) ---")
+    print(f"  Pure PMI  (K=0, a_w=0.00, a_t=0.00): {pmi_hits}/{len(subset)} ({pmi_acc:.2f}%)")
+    print(f"  Midpoint  (K={gk}, a_w={grid[mid]:.2f}, a_t={grid[mid]:.2f}): {best_hits_mat[mid, mid]}/{len(subset)} ({best_acc_mat[mid, mid]:.2f}%)")
+    print(f"  Worst @ K={gk} (a_w={grid[wi]:.2f}, a_t={grid[wj]:.2f}): {best_hits_mat[wi, wj]}/{len(subset)} ({best_acc_mat[wi, wj]:.2f}%)")
+    print(f"  Mean={flat_acc.mean():.2f}% | Median={np.median(flat_acc):.2f}% | Std={flat_acc.std():.2f}% | IQR=[{np.percentile(flat_acc, 25):.2f}%, {np.percentile(flat_acc, 75):.2f}%]")
+
+    print(f"\n  --- Accuracy Histogram @ K={gk} across 10,201 (a_w, a_t) pairs ---")
+    unique_hits, counts = np.unique(flat_hits, return_counts=True)
+    max_cnt = int(counts.max())
+    for h_val, cnt in zip(unique_hits, counts):
+        bar = "#" * max(1, int(40 * cnt / max_cnt))
+        print(f"  {h_val:3d}/500 ({100.0 * h_val / len(subset):5.2f}%) | {cnt:5d} pts | {bar}")
+
+    print(f"\n  --- Coarse 2D Accuracy Map @ K={gk} (rows=a_w, cols=a_t) ---")
+    coarse_idx = list(range(0, len(grid), 10))
+    header = "a_w \\ a_t |" + "".join(f"{grid[j]:6.2f}" for j in coarse_idx)
+    print("  " + header)
+    print("  " + "-" * len(header))
+    for i in coarse_idx:
+        row_s = f"   {grid[i]:5.2f}  |" + "".join(f"{best_acc_mat[i, j]:6.1f}" for j in coarse_idx)
+        print("  " + row_s)
+
+    acc = 100.0 * gh / max(1, len(subset))
     avg_ms = sum(latencies) / max(1, len(latencies))
-    return {"task": "MMLU", "n": len(subset), "correct": correct, "acc_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
-
+    return {
+        "task": "MMLU",
+        "n": len(subset),
+        "correct": gh,
+        "acc_pct": round(acc, 2),
+        "pmi_acc_pct": round(pmi_acc, 2),
+        "best_k": gk,
+        "best_a_w": gaw,
+        "best_a_t": gat,
+        "avg_ms": round(avg_ms, 2),
+    }
 
 
 

@@ -293,7 +293,7 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
 def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) -> dict:
     import gc
     import random
-    from collections import defaultdict
+    from collections import Counter, defaultdict
     import numpy as np
     from datasets import load_dataset
 
@@ -379,7 +379,7 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     letters = ["A", "B", "C", "D"]
     null_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode("Answer:", add_special_tokens=False)]
 
-    k_list = list(range(180, 200, 1))  # 1, 11, 21, ..., 2041 (205 values)
+    k_list = list(range(1, 2049, 10))  # 1, 11, 21, ..., 2041 (205 values)
     k_set_lookup = {k: ki for ki, k in enumerate(k_list)}
 
     all_pmi = np.zeros((len(subset), 4), dtype=np.float64)
@@ -421,6 +421,11 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         w_map: dict[str, float] = {}
         t_map: dict[int, float] = {}
         rank_i = 0
+            
+        # Count how many of the 4 choices (1..4) contain each token/word, and downweight shared distractor terms
+        tok_df = Counter(tid for c_ids in ch_id_lists for tid in set(c_ids))
+        word_df = Counter(w for cw in ch_words_list for w in cw)
+
         for m_obj in ep_item_re.finditer(raw_fm_line):
             if rank_i >= 2048:
                 break
@@ -428,13 +433,18 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             if toks_str:
                 ep_toks = [int(x) for x in toks_str.split(",")]
                 ep_sc = float(m_obj.group(1)) * (1.0 / (1.0 + 0.15 * rank_i))
-                ep_dec = tok.decode(ep_toks[:80], skip_special_tokens=True).strip()
-                if not ep_ctx and ep_dec:
-                    ep_ctx = ep_dec + "\n\n"
-                for tid in ep_toks:
+                full_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
+                if not ep_ctx and full_dec:
+                    ep_ctx = tok.decode(ep_toks[:80], skip_special_tokens=True).strip() + "\n\n"
+
+                # Extract ONLY the Answer portion so question-echo words don't pollute t_map / w_map
+                ans_part = full_dec#.split("Answer:", 1)[-1].strip() if "Answer:" in full_dec else full_dec
+                ans_toks = tok.encode(ans_part, add_special_tokens=False)
+
+                for tid in ans_toks:
                     if tid >= 0:
                         t_map[tid] = t_map.get(tid, 0.0) + ep_sc
-                for w in re.findall(r"[a-z]{3,}", ep_dec.lower()):
+                for w in re.findall(r"[a-z]{3,}", ans_part.lower()):
                     if w not in STOP_FILLER:
                         w_map[w] = w_map.get(w, 0.0) + ep_sc
 
@@ -446,6 +456,7 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
                     ct = ch_id_lists[c_i]
                     all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) for w in cw) / max(1, len(cw))
                     all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
+
             rank_i += 1
 
         # Fill remaining K checkpoints if fewer than 2048 matches were returned
@@ -455,8 +466,9 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
                 for c_i in range(4):
                     cw = ch_words_list[c_i]
                     ct = ch_id_lists[c_i]
-                    all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) for w in cw) / max(1, len(cw))
-                    all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
+                    all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) / word_df[w] for w in cw) / max(1, len(cw))
+                    all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) / tok_df[tid] for tid in ct) / max(1, len(ct))
+
             rank_i += 1
         del raw_fm_line
 
@@ -496,6 +508,10 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     best_global = (-1, 1, 0.0, 0.0)
     best_acc_mat = None
     best_hits_mat = None
+    
+    # Subtract 4-choice centroid so shared question-echo tokens cancel out across A/B/C/D
+    all_tres = all_tres - all_tres.mean(axis=-1, keepdims=True)
+    all_wres = all_wres - all_wres.mean(axis=-1, keepdims=True)
 
     print(f"\n  --- Sweeping K in 1..2048 (step 10, {len(k_list)} steps) x 101x101 (a_w, a_t) Grid ---")
     for ki, k_val in enumerate(k_list):

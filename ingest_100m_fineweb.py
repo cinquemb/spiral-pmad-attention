@@ -31,6 +31,32 @@ TOK_PAT = re.compile(
     r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
 )
 
+class GlobalDelex:
+    def __init__(self, start_c: int = 0, start_p: int = 0, start_v: int = 0):
+        self.c_i = start_c
+        self.p_i = start_p
+        self.v_i = start_v
+
+    def __call__(self, txt: str) -> str:
+        txt_s = txt.strip()
+        if not txt_s or not TOK_PAT.search(txt_s):
+            return txt_s
+        def repl_t(m):
+            if m.group("cur"):
+                nm = f"CUR_{self.c_i}"; self.c_i += 1; return nm
+            if m.group("pct"):
+                nm = f"PCT_{self.p_i}"; self.p_i += 1; return nm
+            nm = f"VAL_{self.v_i}"; self.v_i += 1; return nm
+        delex = TOK_PAT.sub(repl_t, txt_s)
+        tags = []
+        if INC_CUES.search(txt_s):
+            tags.append("OP_INC")
+        if DEC_CUES.search(txt_s):
+            tags.append("OP_DEC")
+        prefix = (" ".join(tags) + " ") if tags else ""
+        return prefix + delex
+
+
 def delex_fineweb_doc(txt: str) -> str:
     txt_s = txt.strip()
     if not txt_s or not TOK_PAT.search(txt_s):
@@ -75,9 +101,11 @@ def worker_ingest(worker_id: int, num_workers: int, target_tokens: int,
     next_save = save_every
     t0 = time.perf_counter()
     buf = []
+    delex_fn = GlobalDelex(start_v=worker_id * 10_000_000)
     for row in ds_shard:
         txt = (row.get("text") or "").strip()
-        txt = delex_fineweb_doc(txt)
+        txt = delex_fn(txt)
+        #txt = delex_fineweb_doc(txt)
         if not txt:
             continue
         ids = [min(t, vocab_cap - 1) for t in tok.encode(txt, add_special_tokens=False)]

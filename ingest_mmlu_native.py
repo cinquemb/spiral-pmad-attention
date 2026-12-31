@@ -27,6 +27,32 @@ TOK_PAT = re.compile(
     r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
 )
 
+class GlobalDelex:
+    def __init__(self, start_c: int = 0, start_p: int = 0, start_v: int = 0):
+        self.c_i = start_c
+        self.p_i = start_p
+        self.v_i = start_v
+
+    def __call__(self, txt: str) -> str:
+        txt_s = txt.strip()
+        if not txt_s or not TOK_PAT.search(txt_s):
+            return txt_s
+        def repl_t(m):
+            if m.group("cur"):
+                nm = f"CUR_{self.c_i}"; self.c_i += 1; return nm
+            if m.group("pct"):
+                nm = f"PCT_{self.p_i}"; self.p_i += 1; return nm
+            nm = f"VAL_{self.v_i}"; self.v_i += 1; return nm
+        delex = TOK_PAT.sub(repl_t, txt_s)
+        tags = []
+        if INC_CUES.search(txt_s):
+            tags.append("OP_INC")
+        if DEC_CUES.search(txt_s):
+            tags.append("OP_DEC")
+        prefix = (" ".join(tags) + " ") if tags else ""
+        return prefix + delex
+
+
 def delex_mmlu_pair(q: str, ans_txt: str) -> str:
     combined = f"Question: {q.strip()}\nAnswer: {ans_txt.strip()}"
     if not TOK_PAT.search(combined):
@@ -71,12 +97,17 @@ def main():
     with tempfile.TemporaryDirectory(prefix="pmad_mmlu_full_") as tmp:
         mmlu = load_dataset("cais/mmlu", "all", split="auxiliary_train", cache_dir=tmp)
         print(f"Ingesting {len(mmlu):,} MMLU auxiliary_train Q&A episodes (typed-slot delex) via native LEARN...")
+        
+        delex_fn = GlobalDelex()
         for idx, row in enumerate(mmlu, 1):
             q = row["question"].strip()
             ans_txt = row["choices"][int(row["answer"])].strip()
-            ep = delex_mmlu_pair(q, ans_txt)
+            
+
+            ep = delex_fn(ans_txt)
+            ep = delex_fn(f"Question: {q}\nAnswer: {ans_txt}") + "\n\n"
             ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]
-            if 8 <= len(ids) <= 2048:
+            if 1 <= len(ids):
                 proc.stdin.write("LEARN target " + " ".join(map(str, ids)) + "\n")
                 proc.stdin.flush()
                 proc.stdout.readline()

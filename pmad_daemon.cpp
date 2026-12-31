@@ -165,6 +165,52 @@ int main(int argc, char** argv) {
             it_d->second->merge_from(*it_s->second);
             std::cout << "{\"status\":\"ok\",\"cmd\":\"MERGE\",\"dst\":\"" << dst_name
                       << "\",\"src\":\"" << src_name << "\"}\n" << std::flush;
+        } else if (cmd == "LEARN_QA") {
+            std::string name;
+            iss >> name;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::vector<int> toks;
+            int id = 0;
+            while (iss >> id) toks.push_back(id);
+            auto& c = *it->second;
+            c.ingest_tokens(toks, 1.0, false); // Train parametric weights once
+            if (toks.size() >= 8 && toks.size() <= 2048) {
+                pmad::PMADCartridge::AssociativeEpisode ep;
+                // Compute cue spinor over the Question prefix (up to "\nAnswer:")
+                int colon_tok = toks[1];
+                size_t q_end = toks.size();
+                for (size_t i = 2; i + 1 < toks.size(); ++i) {
+                    if (toks[i] == colon_tok) { q_end = i + 1; break; }
+                }
+                ep.attr_spin = c.compute_cue_spinor(toks.data(), q_end);
+                // Store FULL Question + Answer tokens so tok_to_episodes indexes Question keywords
+                // AND ep_ctx provides a complete 1-shot Q&A example!
+                ep.tokens.reserve(toks.size());
+                for (int tk : toks) ep.tokens.push_back(std::max(0, std::min(c.V - 1, tk)));
+
+                if (c.episode_bank.size() >= 200000) {
+                    c.episode_bank.erase(c.episode_bank.begin());
+                    c.episode_bank.push_back(std::move(ep));
+                    c.rebuild_episode_index();
+                } else {
+                    uint32_t new_id = static_cast<uint32_t>(c.episode_bank.size());
+                    c.episode_bank.push_back(std::move(ep));
+                    std::vector<int> seen;
+                    for (int t : c.episode_bank.back().tokens) {
+                        if (t >= 0 && t < c.V && c.p_uni[t] <= 0.012 &&
+                            std::find(seen.begin(), seen.end(), t) == seen.end()) {
+                            seen.push_back(t);
+                            c.tok_to_episodes[t].push_back(new_id);
+                        }
+                    }
+                }
+            }
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"LEARN_QA\",\"name\":\"" << name
+                      << "\",\"tokens\":" << toks.size() << "}\n" << std::flush;
 
        } else if (cmd == "DISTILL_BATCH") {
             // Format: DISTILL_BATCH <name> <scale> <n_triples> <u0> <v0> <w0> ... | <n_seq> <t0> <t1> ... <top1_0> <top1_1> ...
@@ -910,7 +956,82 @@ int main(int argc, char** argv) {
                 std::cout << "\"" << kv.first << "\":" << std::fixed << std::setprecision(3) << kv.second;
             }
             std::cout << "}}\n" << std::flush;
-}
+        } else if (cmd == "SPREAD_HOPS") {
+            // Format: SPREAD_HOPS <cart_name> <max_hops> <id1> <id2> ...
+            std::string target_name;
+            int max_hops = 5;
+            iss >> target_name >> max_hops;
+            max_hops = std::max(1, std::min(8, max_hops));
+            auto it = cartridges.find(target_name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            const auto& c = *it->second;
+            std::vector<int> q_toks;
+            int id = 0;
+            while (iss >> id) q_toks.push_back(id);
+
+            // Hop 0: Seed rare content tokens from the question
+            std::unordered_map<int, double> cur_act;
+            for (int raw_u : q_toks) {
+                int u = std::max(0, std::min(c.V - 1, raw_u));
+                if (c.p_uni[u] <= 0.012) {
+                    cur_act[u] += -std::log(std::max(1e-9, c.p_uni[u]));
+                }
+            }
+
+            auto diffuse = [&](const std::unordered_map<int, double>& src, size_t keep_k) {
+                std::unordered_map<int, double> dst;
+                for (const auto& kv : src) {
+                    int u = kv.first;
+                    double act_u = kv.second;
+                    double denom = std::max(1e-9, c.word_total_out[u]);
+                    uint32_t beg = c.adj_row_ptr[u];
+                    uint32_t end = c.adj_row_ptr[u + 1];
+                    for (uint32_t idx = beg; idx < end; ++idx) {
+                        int v = c.adj_tok[idx];
+                        if (c.p_uni[v] > 0.015) continue;
+                        double trans_p = c.adj_weight[idx] / denom;
+                        double idf_v = -std::log(std::max(1e-9, c.p_uni[v]));
+                        dst[v] += act_u * trans_p * idf_v;
+                    }
+                }
+                std::vector<std::pair<double, int>> ranked;
+                ranked.reserve(dst.size());
+                for (const auto& kv : dst) ranked.push_back({kv.second, kv.first});
+                size_t k = std::min(keep_k, ranked.size());
+                std::partial_sort(ranked.begin(), ranked.begin() + k, ranked.end(),
+                                  [](const auto& a, const auto& b) { return a.first > b.first; });
+                std::unordered_map<int, double> pruned;
+                pruned.reserve(k);
+                for (size_t i = 0; i < k; ++i) pruned[ranked[i].second] = ranked[i].first;
+                return pruned;
+            };
+
+            // Emit cumulative decayed activation for every hop 1..max_hops in one JSON payload
+            std::unordered_map<int, double> cum_act;
+            double decay = 1.0;
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"SPREAD_HOPS\",\"hops\":[";
+            for (int h = 1; h <= max_hops; ++h) {
+                size_t cap_k = (h == 1) ? 256 : 512;
+                cur_act = diffuse(cur_act, cap_k);
+                for (const auto& kv : cur_act) cum_act[kv.first] += decay * kv.second;
+                decay *= 0.65;
+
+                if (h > 1) std::cout << ",";
+                std::cout << "[";
+                bool first = true;
+                for (const auto& kv : cum_act) {
+                    if (!first) std::cout << ",";
+                    first = false;
+                    std::cout << "[" << kv.first << "," << std::scientific << std::setprecision(4) << kv.second << "]";
+                }
+                std::cout << "]";
+            }
+            std::cout << "]}\n" << std::flush;
+
+      }
 
  else {
             std::cout << "{\"status\":\"error\",\"msg\":\"unknown command: " << cmd << "\"}\n" << std::flush;

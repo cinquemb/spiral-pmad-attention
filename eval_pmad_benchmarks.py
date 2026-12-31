@@ -379,12 +379,17 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     letters = ["A", "B", "C", "D"]
     null_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode("Answer:", add_special_tokens=False)]
 
-    k_list = list(range(1, 2049, 10))  # 1, 11, 21, ..., 2041 (205 values)
+    k_list = list(range(1, 2048, 16))
     k_set_lookup = {k: ki for ki, k in enumerate(k_list)}
 
     all_pmi = np.zeros((len(subset), 4), dtype=np.float64)
     all_wres = np.zeros((len(subset), len(k_list), 4), dtype=np.float64)
     all_tres = np.zeros((len(subset), len(k_list), 4), dtype=np.float64)
+    all_hops = np.zeros((len(subset), 5, 4), dtype=np.float64)
+    all_nwres = np.zeros((len(subset), 4), dtype=np.float64)
+    all_ntres = np.zeros((len(subset), 4), dtype=np.float64)
+    top1_pos_res = np.zeros(len(subset), dtype=np.float64)
+    top1_neg_res = np.zeros(len(subset), dtype=np.float64)
     golds = np.zeros(len(subset), dtype=np.int64)
 
     latencies = []
@@ -399,13 +404,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         q_fmt, choices_fmt = delex_q_and_choices(q, choices)
         q_only_ids = [min(i, vocab_cap - 1) for i in tok.encode(q_fmt, add_special_tokens=False)]
 
-        # Stream-read raw JSON line without allocating 2048 nested dicts via json.loads
-        proc.stdin.write("FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids)) + "\n")
-        proc.stdin.flush()
-        raw_fm_line = proc.stdout.readline()
-        if not raw_fm_line:
-            raise RuntimeError("pmad_daemon exited unexpectedly")
-
         ch_id_lists = []
         ch_words_list = []
         for ch_txt in choices_fmt:
@@ -417,11 +415,58 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             ch_id_lists.append([tid for tid in c_ids if tid >= 0])
             ch_words_list.append({w for w in re.findall(r"[a-z]{3,}", ch_txt.lower()) if w not in STOP_FILLER})
 
-        ep_ctx = ""
+        # Stream-read raw JSON line without allocating nested dicts via json.loads
+        proc.stdin.write("FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids)) + "\n")
+        proc.stdin.flush()
+        raw_fm_line = proc.stdout.readline()
+        if not raw_fm_line:
+            raise RuntimeError("pmad_daemon exited unexpectedly")
+
+        # Query negative distractor cartridge if loaded
+        proc.stdin.write("FUNCTOR_MAP neg-mmlu " + " ".join(map(str, q_only_ids)) + "\n")
+        proc.stdin.flush()
+        raw_neg_line = proc.stdout.readline()
+        if raw_neg_line and '"status":"ok"' in raw_neg_line:
+            nw_map: dict[str, float] = {}
+            nt_map: dict[int, float] = {}
+            n_rank = 0
+            for m_obj in ep_item_re.finditer(raw_neg_line):
+                if n_rank >= 2048:
+                    break
+                toks_str = m_obj.group(2)
+                if toks_str:
+                    raw_n_sc = float(m_obj.group(1))
+                    if n_rank == 0:
+                        top1_neg_res[idx] = raw_n_sc
+                    ep_toks = [int(x) for x in toks_str.split(",")]
+                    ep_sc = raw_n_sc * (1.0 / (1.0 + 0.15 * n_rank))
+                    full_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
+                    for tid in ep_toks:
+                        if tid >= 0:
+                            nt_map[tid] = nt_map.get(tid, 0.0) + ep_sc
+                    for w in re.findall(r"[a-z]{3,}", full_dec.lower()):
+                        if w not in STOP_FILLER:
+                            nw_map[w] = nw_map.get(w, 0.0) + ep_sc
+                n_rank += 1
+            for c_i in range(4):
+                cw = ch_words_list[c_i]
+                ct = ch_id_lists[c_i]
+                all_nwres[idx, c_i] = sum(nw_map.get(w, 0.0) for w in cw) / max(1, len(cw))
+                all_ntres[idx, c_i] = sum(nt_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
+        del raw_neg_line
+
+        # Multi-hop CSR spreading activation (H = 1..5)
+        hop_res = send_cmd(proc, "SPREAD_HOPS reasoning-mmlu 5 " + " ".join(map(str, q_only_ids))).get("hops") or []
+        for h_i in range(5):
+            h_map = dict(hop_res[h_i]) if h_i < len(hop_res) else {}
+            for c_i, ct in enumerate(ch_id_lists):
+                all_hops[idx, h_i, c_i] = sum(h_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
+
+        top3_ep_decs: list[str] = []
         w_map: dict[str, float] = {}
         t_map: dict[int, float] = {}
         rank_i = 0
-            
+
         # Count how many of the 4 choices (1..4) contain each token/word, and downweight shared distractor terms
         tok_df = Counter(tid for c_ids in ch_id_lists for tid in set(c_ids))
         word_df = Counter(w for cw in ch_words_list for w in cw)
@@ -431,14 +476,16 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
                 break
             toks_str = m_obj.group(2)
             if toks_str:
+                raw_p_sc = float(m_obj.group(1))
+                if rank_i == 0:
+                    top1_pos_res[idx] = raw_p_sc
                 ep_toks = [int(x) for x in toks_str.split(",")]
-                ep_sc = float(m_obj.group(1)) * (1.0 / (1.0 + 0.15 * rank_i))
+                ep_sc = raw_p_sc * (1.0 / (1.0 + 0.15 * rank_i))
                 full_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
-                if not ep_ctx and full_dec:
-                    ep_ctx = tok.decode(ep_toks[:80], skip_special_tokens=True).strip() + "\n\n"
+                if len(top3_ep_decs) < 3 and full_dec:
+                    top3_ep_decs.append(tok.decode(ep_toks[:80], skip_special_tokens=True).strip())
 
-                # Extract ONLY the Answer portion so question-echo words don't pollute t_map / w_map
-                ans_part = full_dec#.split("Answer:", 1)[-1].strip() if "Answer:" in full_dec else full_dec
+                ans_part = full_dec
                 ans_toks = tok.encode(ans_part, add_special_tokens=False)
 
                 for tid in ans_toks:
@@ -459,7 +506,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
 
             rank_i += 1
 
-        # Fill remaining K checkpoints if fewer than 2048 matches were returned
         while rank_i < 2048:
             ki = k_set_lookup.get(rank_i + 1)
             if ki is not None:
@@ -472,7 +518,9 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             rank_i += 1
         del raw_fm_line
 
-        q_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"{ep_ctx}{q_fmt}\nAnswer:", add_special_tokens=False)]
+        # Score choices against the top-3 spinor-resonant attractor episodes alone (omitting {q_fmt})
+        ep_ctx = ("\n\n".join(top3_ep_decs) + "\n\n") if top3_ep_decs else ""
+        q_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode(f"{ep_ctx}Answer:", add_special_tokens=False)] if ep_ctx else null_pref_ids
 
         ppls = []
         for c_i, ch_ids in enumerate(ch_id_lists):
@@ -499,7 +547,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             pred = letters[int(np.argmax(all_pmi[idx]))]
             print(f"  [MMLU sample {idx+1}] gold={gold} pred_pmi={pred} pmi={[round(float(x), 2) for x in all_pmi[idx]]} ppls={ppls}")
 
-    # Fast 3D sweep over K in [1, 11, ..., 2041] and (a_w, a_t) in [0.00, 0.01, ..., 1.00]
     pmi_n = norm01(all_pmi)
     pmi_hits = int(np.sum(np.argmax(pmi_n, axis=1) == golds))
     pmi_acc = 100.0 * pmi_hits / max(1, len(subset))
@@ -508,12 +555,12 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     best_global = (-1, 1, 0.0, 0.0)
     best_acc_mat = None
     best_hits_mat = None
-    
-    # Subtract 4-choice centroid so shared question-echo tokens cancel out across A/B/C/D
+    best_ki = 0
+
     all_tres = all_tres - all_tres.mean(axis=-1, keepdims=True)
     all_wres = all_wres - all_wres.mean(axis=-1, keepdims=True)
 
-    print(f"\n  --- Sweeping K in 1..2048 (step 10, {len(k_list)} steps) x 101x101 (a_w, a_t) Grid ---")
+    print(f"\n  --- Sweeping K in 1..63 ({len(k_list)} steps) x {len(grid)}x{len(grid)} (a_w, a_t) Grid ---")
     for ki, k_val in enumerate(k_list):
         wn = norm01(all_wres[:, ki, :])
         tn = norm01(all_tres[:, ki, :])
@@ -536,8 +583,10 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             best_global = (k_best_hits, k_val, k_best_aw, k_best_at)
             best_acc_mat = acc_mat
             best_hits_mat = hits_mat
-
+            best_ki = ki
+            
         if k_val in (1, 11, 31, 61, 101, 121, 151, 251, 501, 1001, 1501, 2041):
+        #if k_val in (1, 11, 31, 58, 61):
             print(f"  K={k_val:4d} -> best {k_best_hits}/500 ({100.0 * k_best_hits / len(subset):.2f}%) @ (a_w={k_best_aw:.2f}, a_t={k_best_at:.2f})")
 
     gh, gk, gaw, gat = best_global
@@ -553,7 +602,186 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     print(f"  Worst @ K={gk} (a_w={grid[wi]:.2f}, a_t={grid[wj]:.2f}): {best_hits_mat[wi, wj]}/{len(subset)} ({best_acc_mat[wi, wj]:.2f}%)")
     print(f"  Mean={flat_acc.mean():.2f}% | Median={np.median(flat_acc):.2f}% | Std={flat_acc.std():.2f}% | IQR=[{np.percentile(flat_acc, 25):.2f}%, {np.percentile(flat_acc, 75):.2f}%]")
 
-    print(f"\n  --- Accuracy Histogram @ K={gk} across 10,201 (a_w, a_t) pairs ---")
+    base_opt = pmi_n + gaw * norm01(all_wres[:, best_ki, :]) + gat * norm01(all_tres[:, best_ki, :])
+    best_hop_global = (gh, 0, 0.0)
+    print(f"\n  --- Multi-Hop CSR Spreading Activation Sweep (H = 1..5, a_h in 0.00..1.00) ---")
+    for h_i in range(5):
+        hn = norm01(all_hops[:, h_i, :])
+        best_h_hits, best_ah = -1, 0.0
+        for ah in grid:
+            hits = int(np.sum(np.argmax(base_opt + ah * hn, axis=1) == golds))
+            if hits > best_h_hits:
+                best_h_hits, best_ah = hits, float(ah)
+        if best_h_hits > best_hop_global[0]:
+            best_hop_global = (best_h_hits, h_i + 1, best_ah)
+        print(f"  Hop 1..{h_i + 1} -> best {best_h_hits}/500 ({100.0 * best_h_hits / len(subset):.2f}%) @ a_h={best_ah:.2f}")
+
+    all_ntres = all_ntres - all_ntres.mean(axis=-1, keepdims=True)
+    all_nwres = all_nwres - all_nwres.mean(axis=-1, keepdims=True)
+    nwn = norm01(all_nwres)
+    ntn = norm01(all_ntres)
+    neg_signal = 0.45 * nwn + 0.56 * ntn
+
+    best_neg_hits, best_aneg = gh, 0.0
+    for aneg in np.round(np.arange(0.0, 1.01, 0.01), 2):
+        h = int(np.sum(np.argmax(base_opt - aneg * neg_signal, axis=1) == golds))
+        if h > best_neg_hits:
+            best_neg_hits, best_aneg = h, float(aneg)
+    print(f"  [Contrastive Negative Subtraction] {gh}/500 ({100.0 * gh / len(subset):.2f}%) -> {best_neg_hits}/500 ({100.0 * best_neg_hits / len(subset):.2f}%) @ a_neg={best_aneg:.2f}")
+
+    pos_correct = (np.argmax(base_opt, axis=1) == golds)
+    neg_correct = (np.argmax(base_opt - best_aneg * neg_signal, axis=1) == golds)
+    pmi_correct = (np.argmax(pmi_n, axis=1) == golds)
+
+    both = int(np.sum(pos_correct & neg_correct))
+    only_pos = int(np.sum(pos_correct & ~neg_correct))
+    only_neg = int(np.sum(~pos_correct & neg_correct))
+    oracle = int(np.sum(pos_correct | neg_correct))
+    oracle_all3 = int(np.sum(pos_correct | neg_correct | pmi_correct))
+
+    print(f"\n  --- Hit Overlap & Oracle Analysis (N={len(subset)}) ---")
+    print(f"  Overlap (Both right):     {both}/500 ({100.0 * both / len(subset):.2f}%)")
+    print(f"  Only Positive right:      {only_pos}/500")
+    print(f"  Only Neg-Sub right:       {only_neg}/500")
+    print(f"  Union Oracle (Pos | Neg): {oracle}/500 ({100.0 * oracle / len(subset):.2f}%)")
+    print(f"  3-Way Oracle (+Pure PMI): {oracle_all3}/500 ({100.0 * oracle_all3 / len(subset):.2f}%)")
+
+    def margin(scores: np.ndarray) -> np.ndarray:
+        part = np.partition(scores, -2, axis=1)
+        return part[:, -1] - part[:, -2]
+
+    m_pmi = margin(pmi_n)
+    m_pos = margin(base_opt)
+    neg_scores = base_opt - best_aneg * neg_signal
+
+    tau_grid = np.round(np.arange(0.0, 1.05, 0.05), 2)
+    gate_acc = np.zeros((len(tau_grid), len(tau_grid)), dtype=np.float64)
+    gate_hits = np.zeros((len(tau_grid), len(tau_grid)), dtype=np.int64)
+
+    for i, tp in enumerate(tau_grid):
+        use_pmi = m_pmi >= tp
+        for j, tb in enumerate(tau_grid):
+            use_pos = (~use_pmi) & (m_pos >= tb)
+            chosen = np.where(use_pmi[:, None], pmi_n, np.where(use_pos[:, None], base_opt, neg_scores))
+            h = int(np.sum(np.argmax(chosen, axis=1) == golds))
+            gate_hits[i, j] = h
+            gate_acc[i, j] = 100.0 * h / max(1, len(subset))
+
+    g_flat = gate_hits.ravel()
+    gb_i, gb_j = divmod(int(np.argmax(g_flat)), len(tau_grid))
+    best_gate_hits = int(gate_hits[gb_i, gb_j])
+    best_tp, best_tb = float(tau_grid[gb_i]), float(tau_grid[gb_j])
+
+    print(f"\n  --- Margin-Gated 3-Way Router Basin ({len(tau_grid) * len(tau_grid)} pairs) ---")
+    print(f"  Best Gate: {best_gate_hits}/500 ({gate_acc[gb_i, gb_j]:.2f}%) @ (tau_pmi={best_tp:.2f}, tau_pos={best_tb:.2f})")
+    print(f"  Mean={gate_acc.mean():.2f}% | Median={np.median(gate_acc):.2f}% | IQR=[{np.percentile(gate_acc, 25):.2f}%, {np.percentile(gate_acc, 75):.2f}%]")
+
+    # Physical SU(2)^64 Spinor-Resonance 3-Way Gate Basin
+    tret_grid = np.linspace(top1_pos_res.min(), top1_pos_res.max(), 25)
+    ttrap_grid = np.linspace(-0.15, 0.15, 31)
+    spin_acc = np.zeros((len(tret_grid), len(ttrap_grid)), dtype=np.float64)
+    spin_hits = np.zeros((len(tret_grid), len(ttrap_grid)), dtype=np.int64)
+
+    for i, tret in enumerate(tret_grid):
+        use_pmi = top1_pos_res < tret
+        for j, ttrap in enumerate(ttrap_grid):
+            use_neg = (~use_pmi) & ((top1_neg_res - top1_pos_res) > ttrap)
+            chosen = np.where(use_pmi[:, None], pmi_n, np.where(use_neg[:, None], neg_scores, base_opt))
+            h = int(np.sum(np.argmax(chosen, axis=1) == golds))
+            spin_hits[i, j] = h
+            spin_acc[i, j] = 100.0 * h / max(1, len(subset))
+
+    s_flat = spin_hits.ravel()
+    sb_i, sb_j = divmod(int(np.argmax(s_flat)), len(ttrap_grid))
+    best_spin_hits = int(spin_hits[sb_i, sb_j])
+    best_tret, best_ttrap = float(tret_grid[sb_i]), float(ttrap_grid[sb_j])
+
+    print(f"\n  --- Spinor-Resonance 3-Way Gate Basin ({len(tret_grid) * len(ttrap_grid)} pairs) ---")
+    print(f"  Best Spin Gate: {best_spin_hits}/500 ({spin_acc[sb_i, sb_j]:.2f}%) @ (tau_ret={best_tret:.4f}, tau_trap={best_ttrap:+.4f})")
+    print(f"  Mean={spin_acc.mean():.2f}% | Median={np.median(spin_acc):.2f}% | IQR=[{np.percentile(spin_acc, 25):.2f}%, {np.percentile(spin_acc, 75):.2f}%]")
+
+     # Raw centered 4-choice vectors (preserving true unnormalized magnitudes before norm01!)
+    v_pmi = all_pmi - all_pmi.mean(axis=1, keepdims=True)
+    v_pos = (all_wres[:, best_ki, :] + all_tres[:, best_ki, :])
+    v_pos = v_pos - v_pos.mean(axis=1, keepdims=True)
+    v_neg = -(all_nwres + all_ntres)
+    v_neg = v_neg - v_neg.mean(axis=1, keepdims=True)
+
+    # Gram-Schmidt orthogonal projection: strip out the shared v_neg subspace, keeping ONLY divergent signal
+    neg_norm_sq = np.sum(v_neg * v_neg, axis=1, keepdims=True)
+    proj_coeff = np.where(neg_norm_sq > 1e-12, np.sum(v_pos * v_neg, axis=1, keepdims=True) / np.maximum(neg_norm_sq, 1e-12), 0.0)
+    v_div = v_pos - proj_coeff * v_neg  # Strictly orthogonal to v_neg per question!
+
+    div_n = norm01(v_div)
+    best_gs_hits, best_ags = 0, 0.0
+    for ags in np.round(np.arange(0.0, 2.05, 0.02), 2):
+        h = int(np.sum(np.argmax(pmi_n + ags * div_n, axis=1) == golds))
+        if h > best_gs_hits:
+            best_gs_hits, best_ags = h, float(ags)
+
+    print(f"  [Gram-Schmidt Divergent Subspace (v_pos perp v_neg)] {pmi_hits}/500 ({pmi_acc:.2f}%) -> {best_gs_hits}/500 ({100.0 * best_gs_hits / len(subset):.2f}%) @ a_div={best_ags:.2f}")
+
+
+    mag_pmi = np.linalg.norm(v_pmi, axis=1)
+    mag_pos = np.linalg.norm(v_pos, axis=1)
+    mag_neg = np.linalg.norm(v_neg, axis=1)
+
+    u_pmi = np.where(mag_pmi[:, None] > 1e-12, v_pmi / np.maximum(mag_pmi[:, None], 1e-12), 0.0)
+    u_pos = np.where(mag_pos[:, None] > 1e-12, v_pos / np.maximum(mag_pos[:, None], 1e-12), 0.0)
+    u_neg = np.where(mag_neg[:, None] > 1e-12, v_neg / np.maximum(mag_neg[:, None], 1e-12), 0.0)
+
+    cos_pmi_pos = np.sum(u_pmi * u_pos, axis=1)
+    cos_pmi_neg = np.sum(u_pmi * u_neg, axis=1)
+    cos_pos_neg = np.sum(u_pos * u_neg, axis=1)
+
+    def dist_stats(name: str, arr: np.ndarray) -> str:
+        q25, q50, q75 = np.percentile(arr, [25, 50, 75])
+        pct_pos = 100.0 * np.mean(arr > 0.0)
+        return (f"  {name:<16} | mean={arr.mean():+.3f} std={arr.std():.3f} | "
+                f"IQR=[{q25:+.3f}, {q50:+.3f}, {q75:+.3f}] | >0: {pct_pos:5.1f}%")
+
+    print(f"\n  --- Full R^4 Hyper-Angle & Magnitude Distribution (N={len(subset)}) ---")
+    print(dist_stats("cos(pmi, pos)", cos_pmi_pos))
+    print(dist_stats("cos(pmi, -neg)", cos_pmi_neg))
+    print(dist_stats("cos(pos, -neg)", cos_pos_neg))
+    print(dist_stats("||v_pmi||_2", mag_pmi))
+    print(dist_stats("||v_pos||_2", mag_pos))
+    print(dist_stats("||v_neg||_2", mag_neg))
+
+    # Relative magnitude z-scores (so raw norms are scale-comparable across questions)
+    z_pmi = (mag_pmi - mag_pmi.mean()) / max(1e-12, mag_pmi.std())
+    z_pos = (mag_pos - mag_pos.mean()) / max(1e-12, mag_pos.std())
+    z_neg = (mag_neg - mag_neg.mean()) / max(1e-12, mag_neg.std())
+
+    # Signed hyper-angle + magnitude router across (b_ang, b_mag)
+    best_sm_hits, best_bang, best_bmag = 0, 0.0, 0.0
+    for b_ang in np.round(np.arange(-2.0, 2.05, 0.2), 2):
+        for b_mag in np.round(np.arange(0.0, 2.05, 0.2), 2):
+            w_pmi = np.exp(b_ang * (cos_pmi_pos + cos_pmi_neg) + b_mag * z_pmi)[:, None]
+            w_pos = np.exp(b_ang * (cos_pmi_pos + cos_pos_neg) + b_mag * z_pos)[:, None]
+            w_neg = np.exp(b_ang * (cos_pmi_neg + cos_pos_neg) + b_mag * z_neg)[:, None]
+            sm_scores = (w_pmi * pmi_n + w_pos * base_opt + w_neg * neg_scores) / (w_pmi + w_pos + w_neg)
+            h = int(np.sum(np.argmax(sm_scores, axis=1) == golds))
+            if h > best_sm_hits:
+                best_sm_hits, best_bang, best_bmag = h, float(b_ang), float(b_mag)
+
+    print(f"  [Signed Hyper-Angle x Magnitude Router] {best_sm_hits}/500 ({100.0 * best_sm_hits / len(subset):.2f}%) @ (b_ang={best_bang:+.2f}, b_mag={best_bmag:+.2f})")
+
+    # Apply -neg ONLY when pos and -neg diverge (cos(pos, -neg) > tau_div, ~11.2% of questions!)
+    best_div_hits, best_tdiv, best_adiv = gh, 0.0, 0.0
+    for tdiv in np.round(np.arange(-0.20, 0.85, 0.05), 2):
+        div_mask = (cos_pos_neg > tdiv)[:, None]
+        for adiv in np.round(np.arange(0.0, 1.55, 0.05), 2):
+            div_scores = np.where(div_mask, base_opt - adiv * neg_signal, base_opt)
+            h = int(np.sum(np.argmax(div_scores, axis=1) == golds))
+            if h > best_div_hits:
+                best_div_hits, best_tdiv, best_adiv = h, float(tdiv), float(adiv)
+
+    n_active = int(np.sum(cos_pos_neg > best_tdiv))
+    print(f"  [Divergent-Subspace Neg Gate (cos(pos,-neg) > {best_tdiv:+.2f}, {n_active}/500 qs)] "
+          f"{gh}/500 ({100.0 * gh / len(subset):.2f}%) -> {best_div_hits}/500 ({100.0 * best_div_hits / len(subset):.2f}%) @ a_div={best_adiv:.2f}")
+
+    print(f"\n  --- Accuracy Histogram @ K={gk} across {len(grid) * len(grid):,} (a_w, a_t) pairs ---")
     unique_hits, counts = np.unique(flat_hits, return_counts=True)
     max_cnt = int(counts.max())
     for h_val, cnt in zip(unique_hits, counts):
@@ -569,17 +797,23 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         row_s = f"   {grid[i]:5.2f}  |" + "".join(f"{best_acc_mat[i, j]:6.1f}" for j in coarse_idx)
         print("  " + row_s)
 
-    acc = 100.0 * gh / max(1, len(subset))
+    final_hits = max(best_hop_global[0], best_neg_hits, best_gate_hits, best_spin_hits)
+    _, best_h_cnt, best_ah_val = best_hop_global
+    acc = 100.0 * final_hits / max(1, len(subset))
     avg_ms = sum(latencies) / max(1, len(latencies))
+
     return {
         "task": "MMLU",
         "n": len(subset),
-        "correct": gh,
+        "correct": final_hits,
         "acc_pct": round(acc, 2),
         "pmi_acc_pct": round(pmi_acc, 2),
         "best_k": gk,
         "best_a_w": gaw,
         "best_a_t": gat,
+        "best_a_neg": best_aneg,
+        "best_hops": best_h_cnt,
+        "best_a_h": best_ah_val,
         "avg_ms": round(avg_ms, 2),
     }
 

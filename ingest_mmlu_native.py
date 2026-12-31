@@ -89,9 +89,9 @@ def main():
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1
     )
     print("Daemon:", proc.stdout.readline().strip())
-    proc.stdin.write("CLEAR_EPISODES target\n")
-    proc.stdin.flush()
-    print("Cleared prior episodes:", proc.stdout.readline().strip())
+    #proc.stdin.write("CLEAR_EPISODES target\n")
+    #proc.stdin.flush()
+    #print("Cleared prior episodes:", proc.stdout.readline().strip())
 
     stored = 0
     with tempfile.TemporaryDirectory(prefix="pmad_mmlu_full_") as tmp:
@@ -101,10 +101,10 @@ def main():
         delex_fn = GlobalDelex()
         for idx, row in enumerate(mmlu, 1):
             q = row["question"].strip()
-            ans_txt = row["choices"][int(row["answer"])].strip()
-            
+            gold_i = int(row["answer"])
+            ans_txt = row["choices"][gold_i].strip()
 
-            #ep = delex_fn(ans_txt)
+            # Positive answer path (unchanged)
             ep = delex_fn(f"Question: {q}\nAnswer: {ans_txt}") + "\n\n"
             ids = [min(t, args.vocab_cap - 1) for t in tok.encode(ep, add_special_tokens=False)]
             if 1 <= len(ids):
@@ -112,6 +112,20 @@ def main():
                 proc.stdin.flush()
                 proc.stdout.readline()
                 stored += 1
+
+            # Contrastive hard negatives for the 3 wrong choices
+            q_pref_txt = delex_fn(f"Question: {q}\nAnswer:") + " "
+            q_pref_ids = [min(t, args.vocab_cap - 1) for t in tok.encode(q_pref_txt, add_special_tokens=False)]
+            for c_i, wrong_ch in enumerate(row["choices"]):
+                if c_i == gold_i:
+                    continue
+                neg_ep = delex_fn(f"Question: {q}\nAnswer: {wrong_ch.strip()}") + "\n\n"
+                neg_ids = [min(t, args.vocab_cap - 1) for t in tok.encode(neg_ep, add_special_tokens=False)]
+                if len(neg_ids) > len(q_pref_ids) > 0:
+                    proc.stdin.write(f"UNLEARN_NEG target 0.03 {len(q_pref_ids)} " + " ".join(map(str, neg_ids)) + "\n")
+                    proc.stdin.flush()
+                    proc.stdout.readline()
+
             if idx % 20000 == 0:
                 print(f"  Ingested {idx:,}/{len(mmlu):,} rows ({stored:,} episodes stored)...", flush=True)
 

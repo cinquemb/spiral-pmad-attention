@@ -1030,6 +1030,72 @@ int main(int argc, char** argv) {
                 std::cout << "]";
             }
             std::cout << "]}\n" << std::flush;
+        } else if (cmd == "UNLEARN_NEG") {
+            // Format: UNLEARN_NEG <cart_name> <eta_neg> <q_len> <id0> <id1> ...
+            std::string name;
+            double eta_neg = 0.04;
+            size_t q_len = 0;
+            iss >> name >> eta_neg >> q_len;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::vector<int> toks;
+            int id = 0;
+            while (iss >> id) toks.push_back(id);
+            auto& c = *it->second;
+            if (toks.size() <= q_len || q_len == 0) {
+                std::cout << "{\"status\":\"ok\",\"cmd\":\"UNLEARN_NEG\",\"skipped\":1}\n" << std::flush;
+                continue;
+            }
+
+            // Evolve fast/slow spinors through the Question + "\nAnswer:" prefix
+            std::vector<pmad::Quat> fast_q(c.N_spin, {1, 0, 0, 0});
+            std::vector<pmad::Quat> slow_q(c.N_spin, {1, 0, 0, 0});
+            std::vector<pmad::Quat> comp_q(c.N_spin, {1, 0, 0, 0});
+            const double a_fast = std::exp(-1.0 / 3.0);
+            const double a_slow = std::exp(-1.0 / 28.0);
+            const double mix_slow = 0.42;
+
+            for (size_t t = 0; t < q_len; ++t) {
+                int u = std::max(0, std::min(c.V - 1, toks[t]));
+                const pmad::Quat* uq = &c.word_spin[static_cast<size_t>(u) * c.N_spin];
+                for (int j = 0; j < c.N_spin; ++j) {
+                    fast_q[j] = pmad::q_slerp_lin(pmad::q_mul(uq[j], fast_q[j]), uq[j], 1.0 - a_fast);
+                    slow_q[j] = pmad::q_slerp_lin(slow_q[j], pmad::q_mul(uq[j], slow_q[j]), 1.0 - a_slow);
+                    comp_q[j] = pmad::q_slerp_lin(fast_q[j], slow_q[j], mix_slow);
+                }
+            }
+
+            // Repel every distractor choice token's spinor away from comp_q[j]
+            // (and downweight direct CSR edge from "Answer:" colon token to first distractor token)
+            int ans_colon = std::max(0, std::min(c.V - 1, toks[q_len - 1]));
+            int first_neg = std::max(0, std::min(c.V - 1, toks[q_len]));
+            for (uint32_t idx = c.adj_row_ptr[ans_colon]; idx < c.adj_row_ptr[ans_colon + 1]; ++idx) {
+                if (c.adj_tok[idx] == first_neg) {
+                    double dec = std::min(c.adj_weight[idx] * 0.5, eta_neg * 2.0);
+                    c.adj_weight[idx] = std::max(1e-6, c.adj_weight[idx] - dec);
+                    c.word_total_out[ans_colon] = std::max(1e-6, c.word_total_out[ans_colon] - dec);
+                    break;
+                }
+            }
+
+            for (size_t t = q_len; t < toks.size(); ++t) {
+                int v_neg = std::max(0, std::min(c.V - 1, toks[t]));
+                if (c.p_uni[v_neg] > 0.015) continue; // Only repel content tokens, not glue words
+                pmad::Quat* nq = &c.word_spin[static_cast<size_t>(v_neg) * c.N_spin];
+                for (int j = 0; j < c.N_spin; ++j) {
+                    nq[j] = pmad::q_norm({
+                        (1.0 + eta_neg) * nq[j].w - eta_neg * comp_q[j].w,
+                        (1.0 + eta_neg) * nq[j].x - eta_neg * comp_q[j].x,
+                        (1.0 + eta_neg) * nq[j].y - eta_neg * comp_q[j].y,
+                        (1.0 + eta_neg) * nq[j].z - eta_neg * comp_q[j].z
+                    });
+                }
+            }
+
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"UNLEARN_NEG\",\"name\":\"" << name << "\"}\n" << std::flush;
 
       }
 

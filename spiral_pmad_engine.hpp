@@ -193,49 +193,88 @@ struct PMADCartridge {
     // bench_12 Non-Abelian State-Routed Generator Mask: 8-bit expert affinity per CSR edge
     std::vector<uint8_t> exp_edge_mask;
     
-        // bench_9 Multi-Pattern Associative Phase-Memory Bank (Eq. 34-36):
-    // Stores P episode attractors (slow_q spinor signature + token trajectory)
-    // retrieved via multi-harmonic spinor resonance Z_{mem, h}^{(p)}
-    struct AssociativeEpisode {
-        std::vector<Quat16> attr_spin; // N_spin 8-byte quantized unit quaternions (4x RAM compression)
-        std::vector<int> tokens;       // Realized token sequence of the episode
-    };
-    std::vector<AssociativeEpisode> episode_bank;
-    
-        // Inverted index: rare content token -> list of episode indices in episode_bank
-    std::unordered_map<int, std::vector<uint32_t>> tok_to_episodes;
+    // Flat CSR Phase-Memory Episode Bank (zero per-episode heap allocations, linear L3 cache streaming):
+    // Episode p occupies:
+    //   - spinor slice: ep_spin_pool[p * N_spin .. (p + 1) * N_spin)
+    //   - token slice:  ep_tok_pool[ep_row_ptr[p] .. ep_row_ptr[p + 1])
+    std::vector<Quat16> ep_spin_pool;
+    std::vector<uint32_t> ep_row_ptr{0};
+    std::vector<int32_t> ep_tok_pool;
 
-    void rebuild_episode_index() {
+    size_t num_episodes() const {
+        return ep_row_ptr.empty() ? 0 : (ep_row_ptr.size() - 1);
+    }
+
+    void clear_episodes() {
+        ep_spin_pool.clear();
+        ep_row_ptr.assign(1, 0);
+        ep_tok_pool.clear();
         tok_to_episodes.clear();
-        for (uint32_t p = 0; p < static_cast<uint32_t>(episode_bank.size()); ++p) {
-            const auto& toks = episode_bank[p].tokens;
-            // Index unique content tokens (p_uni <= 0.012) in this episode
+        ep_index_dirty = true;
+    }
+
+    void append_episode(const std::vector<Quat16>& spin, const int* toks, size_t n_toks) {
+        if (num_episodes() >= 5000000) return; // Cap at 5,000,000 flat CSR episodes
+        uint32_t new_id = static_cast<uint32_t>(num_episodes());
+        ep_spin_pool.insert(ep_spin_pool.end(), spin.begin(), spin.end());
+        ep_tok_pool.insert(ep_tok_pool.end(), toks, toks + n_toks);
+        ep_row_ptr.push_back(static_cast<uint32_t>(ep_tok_pool.size()));
+
+        // Only maintain inverted index incrementally if already materialized
+        if (!ep_index_dirty) {
             std::vector<int> seen;
-            seen.reserve(toks.size());
-            for (int t : toks) {
-                if (t >= 0 && t < V && p_uni[t] <= 0.012) {
-                    if (std::find(seen.begin(), seen.end(), t) == seen.end()) {
-                        seen.push_back(t);
-                        tok_to_episodes[t].push_back(p);
-                    }
+            seen.reserve(n_toks);
+            for (size_t i = 0; i < n_toks; ++i) {
+                int t = toks[i];
+                if (t >= 0 && t < V && p_uni[t] <= 0.012 &&
+                    std::find(seen.begin(), seen.end(), t) == seen.end()) {
+                    seen.push_back(t);
+                    tok_to_episodes[t].push_back(new_id);
                 }
             }
         }
     }
 
+    // Lazy inverted index: only built on demand if candidate_episodes() is called (skipped during MMLU sweep!)
+    mutable std::unordered_map<int, std::vector<uint32_t>> tok_to_episodes;
+    mutable bool ep_index_dirty = true;
+
+    void ensure_episode_index() const {
+        if (!ep_index_dirty) return;
+        tok_to_episodes.clear();
+        size_t P = num_episodes();
+        for (uint32_t p = 0; p < static_cast<uint32_t>(P); ++p) {
+            uint32_t beg = ep_row_ptr[p];
+            uint32_t end = ep_row_ptr[p + 1];
+            std::vector<int> seen;
+            seen.reserve(end - beg);
+            for (uint32_t idx = beg; idx < end; ++idx) {
+                int t = ep_tok_pool[idx];
+                if (t >= 0 && t < V && p_uni[t] <= 0.012 &&
+                    std::find(seen.begin(), seen.end(), t) == seen.end()) {
+                    seen.push_back(t);
+                    tok_to_episodes[t].push_back(p);
+                }
+            }
+        }
+        ep_index_dirty = false;
+    }
+
     // Returns top-K candidate episode indices sharing rare content tokens with `q_chain` (zero-allocation flat array)
     std::vector<uint32_t> candidate_episodes(const std::vector<int>& q_chain, size_t max_cands = 2048) const {
         std::vector<uint32_t> out;
-        if (episode_bank.empty()) return out;
+        size_t P = num_episodes();
+        if (P == 0) return out;
+        ensure_episode_index();
         if (tok_to_episodes.empty() || q_chain.empty()) {
-            size_t lim = std::min(max_cands, episode_bank.size());
+            size_t lim = std::min(max_cands, P);
             out.reserve(lim);
             for (uint32_t p = 0; p < static_cast<uint32_t>(lim); ++p) out.push_back(p);
             return out;
         }
-        std::vector<uint16_t> hit_counts(episode_bank.size(), 0);
+        std::vector<uint16_t> hit_counts(P, 0);
         std::vector<uint32_t> touched;
-        touched.reserve(std::min<size_t>(episode_bank.size(), 32768));
+        touched.reserve(std::min<size_t>(P, 32768));
 
         for (int qt : q_chain) {
             auto it = tok_to_episodes.find(qt);
@@ -246,7 +285,7 @@ struct PMADCartridge {
             }
         }
         if (touched.empty()) {
-            size_t lim = std::min(max_cands, episode_bank.size());
+            size_t lim = std::min(max_cands, P);
             out.reserve(lim);
             for (uint32_t p = 0; p < static_cast<uint32_t>(lim); ++p) out.push_back(p);
             return out;
@@ -261,9 +300,6 @@ struct PMADCartridge {
         for (size_t i = 0; i < keep; ++i) out.push_back(ranked[i].second);
         return out;
     }
-
-
-
 
     // Computes a non-commuting SU(2)^{N_spin} sequence spinor + ordered content subword chain
     std::vector<Quat> compute_cue_spinor(const int* toks, size_t len, std::vector<int>* out_chain = nullptr) const {
@@ -287,7 +323,8 @@ struct PMADCartridge {
                                                               int H_harm = 4,
                                                               double beta_recall = 32.0) const {
         std::unordered_map<int, double> boost_map;
-        if (episode_bank.empty() || query_toks.empty()) return boost_map;
+        size_t P = num_episodes();
+        if (P == 0 || query_toks.empty()) return boost_map;
 
         std::vector<int> q_chain;
         std::vector<Quat> query_q = compute_cue_spinor(query_toks.data(), query_toks.size(), &q_chain);
@@ -300,13 +337,12 @@ struct PMADCartridge {
         }
         for (int h = 0; h < H_harm; ++h) harm_w[h] /= w_sum;
 
-        size_t P = episode_bank.size();
         std::vector<double> scores(P, 0.0);
         double max_s = -1e30;
 
         for (size_t p = 0; p < P; ++p) {
-            const auto& attr = episode_bank[p].attr_spin;
-            if (static_cast<int>(attr.size()) < N_spin) continue;
+            if ((p + 1) * static_cast<size_t>(N_spin) > ep_spin_pool.size()) continue;
+            const Quat16* attr = &ep_spin_pool[p * static_cast<size_t>(N_spin)];
 
             // 1) Non-commuting SU(2) multi-harmonic spinor attractor score (bench_9)
             std::vector<double> zr(H_harm, 0.0), zi(H_harm, 0.0);
@@ -331,14 +367,15 @@ struct PMADCartridge {
             }
 
             // 2) Exact contiguous subword chain match inside episode header (first 20 answer tokens)
-            const auto& ep_toks = episode_bank[p].tokens;
-            size_t header_lim = std::min<size_t>(20, ep_toks.size());
+            uint32_t ep_beg = ep_row_ptr[p];
+            uint32_t ep_end = ep_row_ptr[p + 1];
+            size_t header_lim = std::min<size_t>(20, ep_end - ep_beg);
             int best_run = 0;
             for (size_t qi = 0; qi < q_chain.size(); ++qi) {
                 for (size_t ei = 0; ei < header_lim; ++ei) {
                     int run = 0;
                     while (qi + run < q_chain.size() && ei + run < header_lim &&
-                           q_chain[qi + run] == ep_toks[ei + run]) {
+                           q_chain[qi + run] == ep_tok_pool[ep_beg + ei + run]) {
                         run++;
                     }
                     if (run > best_run) best_run = run;
@@ -360,10 +397,11 @@ struct PMADCartridge {
         for (size_t p = 0; p < P; ++p) {
             pi[p] /= std::max(1e-12, pi_sum);
             if (pi[p] < 0.10) continue;
-            const auto& toks = episode_bank[p].tokens;
-            for (size_t idx = 0; idx < toks.size(); ++idx) {
-                double pos_w = 1.0 / (1.0 + 0.01 * static_cast<double>(idx));
-                boost_map[toks[idx]] += pi[p] * pos_w;
+            uint32_t ep_beg = ep_row_ptr[p];
+            uint32_t ep_end = ep_row_ptr[p + 1];
+            for (uint32_t idx = ep_beg; idx < ep_end; ++idx) {
+                double pos_w = 1.0 / (1.0 + 0.01 * static_cast<double>(idx - ep_beg));
+                boost_map[ep_tok_pool[idx]] += pi[p] * pos_w;
             }
         }
         return boost_map;
@@ -461,32 +499,41 @@ struct PMADCartridge {
         rebuild_hub_roles();
         
         //convert to new format old formated ones
-        episode_bank.clear();
+        clear_episodes();
         uint32_t ep_magic = 0;
         uint64_t n_ep = 0;
         if (fin.read(reinterpret_cast<char*>(&ep_magic), sizeof(ep_magic)) &&
             (ep_magic == 0x45504953u || ep_magic == 0x45504951u) &&
             fin.read(reinterpret_cast<char*>(&n_ep), sizeof(n_ep))) {
-            episode_bank.resize(static_cast<size_t>(n_ep));
+            ep_spin_pool.reserve(static_cast<size_t>(n_ep) * static_cast<size_t>(N_spin));
+            ep_row_ptr.reserve(static_cast<size_t>(n_ep) + 1);
+            ep_tok_pool.reserve(static_cast<size_t>(n_ep) * 32);
             if (ep_magic == 0x45504951u) {
-                for (size_t i = 0; i < episode_bank.size(); ++i) {
-                    read_vec(fin, episode_bank[i].attr_spin);
-                    read_vec(fin, episode_bank[i].tokens);
+                std::vector<Quat16> tmp_spin;
+                std::vector<int> tmp_toks;
+                for (uint64_t i = 0; i < n_ep; ++i) {
+                    read_vec(fin, tmp_spin);
+                    read_vec(fin, tmp_toks);
+                    ep_spin_pool.insert(ep_spin_pool.end(), tmp_spin.begin(), tmp_spin.end());
+                    ep_tok_pool.insert(ep_tok_pool.end(), tmp_toks.begin(), tmp_toks.end());
+                    ep_row_ptr.push_back(static_cast<uint32_t>(ep_tok_pool.size()));
                 }
             } else {
                 std::vector<Quat> legacy_spin;
-                for (size_t i = 0; i < episode_bank.size(); ++i) {
+                std::vector<int> tmp_toks;
+                for (uint64_t i = 0; i < n_ep; ++i) {
                     read_vec(fin, legacy_spin);
-                    episode_bank[i].attr_spin.resize(legacy_spin.size());
                     for (size_t j = 0; j < legacy_spin.size(); ++j) {
-                        episode_bank[i].attr_spin[j] = q_to_16(legacy_spin[j]);
+                        ep_spin_pool.push_back(q_to_16(legacy_spin[j]));
                     }
-                    read_vec(fin, episode_bank[i].tokens);
+                    read_vec(fin, tmp_toks);
+                    ep_tok_pool.insert(ep_tok_pool.end(), tmp_toks.begin(), tmp_toks.end());
+                    ep_row_ptr.push_back(static_cast<uint32_t>(ep_tok_pool.size()));
                 }
             }
         }
-        rebuild_episode_index();
         return true;
+
     }
 
     bool save_pmad(const std::string& path) const {
@@ -504,15 +551,23 @@ struct PMADCartridge {
         write_vec(fout, ng_tok); write_vec(fout, ng_cnt); write_vec(fout, ng_tot_cnt);
         write_vec(fout, word_total_out); write_vec(fout, word_class); write_vec(fout, p_uni);
         uint32_t ep_magic = 0x45504951u; // "EPIQ" (Quat16 compressed episodes)
-        uint64_t n_ep = static_cast<uint64_t>(episode_bank.size());
+        uint64_t n_ep = static_cast<uint64_t>(num_episodes());
         fout.write(reinterpret_cast<const char*>(&ep_magic), sizeof(ep_magic));
         fout.write(reinterpret_cast<const char*>(&n_ep), sizeof(n_ep));
-        for (const auto& ep : episode_bank) {
-            write_vec(fout, ep.attr_spin);
-            write_vec(fout, ep.tokens);
+        std::vector<Quat16> tmp_spin(N_spin);
+        std::vector<int> tmp_toks;
+        for (uint64_t p = 0; p < n_ep; ++p) {
+            const Quat16* sp_src = &ep_spin_pool[p * static_cast<size_t>(N_spin)];
+            std::copy(sp_src, sp_src + N_spin, tmp_spin.begin());
+            uint32_t beg = ep_row_ptr[p];
+            uint32_t end = ep_row_ptr[p + 1];
+            tmp_toks.assign(ep_tok_pool.begin() + beg, ep_tok_pool.begin() + end);
+            write_vec(fout, tmp_spin);
+            write_vec(fout, tmp_toks);
         }
         return true;
     }
+
 
     void record_basin(int b_idx, int v) {
         size_t base = static_cast<size_t>(b_idx) * BASIN_K;
@@ -891,45 +946,23 @@ struct PMADCartridge {
             }
         }
         
-          if (store_episode && tokens.size() >= 1) {    
-  //      if (store_episode && tokens.size() >= 8 && tokens.size() <= 2048) {
+        if (store_episode && tokens.size() >= 1) {
             int colon_tok = tokens[1];
-            size_t ans_start = 0;//std::min<size_t>(12, tokens.size() / 3);
+            size_t ans_start = 0;
             for (size_t i = 2; i + 1 < tokens.size(); ++i) {
                 if (tokens[i] == colon_tok) { ans_start = i + 1; break; }
             }
-            AssociativeEpisode ep;
             auto raw_cue = compute_cue_spinor(tokens.data(), ans_start);
-            ep.attr_spin.resize(raw_cue.size());
-            for (size_t j = 0; j < raw_cue.size(); ++j) ep.attr_spin[j] = q_to_16(raw_cue[j]);
-            ep.tokens.reserve(tokens.size() - ans_start);
+            std::vector<Quat16> q16_cue(raw_cue.size());
+            for (size_t j = 0; j < raw_cue.size(); ++j) q16_cue[j] = q_to_16(raw_cue[j]);
+
+            std::vector<int> clamped_toks;
+            clamped_toks.reserve(tokens.size() - ans_start);
             for (size_t i = ans_start; i < tokens.size(); ++i) {
-                ep.tokens.push_back(std::max(0, std::min(V - 1, tokens[i])));
+                clamped_toks.push_back(std::max(0, std::min(V - 1, tokens[i])));
             }
-            if (episode_bank.size() >= 3000000) {
-
-                episode_bank.erase(episode_bank.begin());
-                episode_bank.push_back(std::move(ep));
-                rebuild_episode_index();
-            } else {
-                uint32_t new_id = static_cast<uint32_t>(episode_bank.size());
-                episode_bank.push_back(std::move(ep));
-                std::vector<int> seen;
-                for (int t : episode_bank.back().tokens) {
-                    if (t >= 0 && t < V && p_uni[t] <= 0.012 &&
-                        std::find(seen.begin(), seen.end(), t) == seen.end()) {
-                        seen.push_back(t);
-                        tok_to_episodes[t].push_back(new_id);
-                    }
-                }
-            }
+            append_episode(q16_cue, clamped_toks.data(), clamped_toks.size());
         }
-
-
-
-        //flush_online_to_csr(128);
-        //rebuild_quotient_classes();
-        //rebuild_hub_roles();
     }
 
  // Merges another shard cartridge (same V and N_spin) via geodesic quaternion averaging
@@ -1544,7 +1577,8 @@ inline void apply_functorial_colimit_reweight(
         size_t top_k = 3) {
 
         std::vector<std::pair<double, uint32_t>> scored;
-        if (target.episode_bank.empty() || reply_tokens.empty()) return scored;
+        size_t P = target.num_episodes();
+        if (P == 0 || reply_tokens.empty()) return scored;
 
         const int N_sp = target.N_spin;
         const double inv_N = 1.0 / static_cast<double>(N_sp);
@@ -1553,11 +1587,9 @@ inline void apply_functorial_colimit_reweight(
             reply_tokens.data(), reply_tokens.size(), &q_chain);
 
         const double harm_w[4] = {0.48, 0.24, 0.16, 0.12};
-        const size_t P = target.episode_bank.size();
         scored.reserve(P);
         for (uint32_t p = 0; p < static_cast<uint32_t>(P); ++p) {
-            const auto& attr = target.episode_bank[p].attr_spin;
-            if (static_cast<int>(attr.size()) < N_sp) continue;
+            const Quat16* attr = &target.ep_spin_pool[static_cast<size_t>(p) * N_sp];
 
             double zr[4] = {0.0, 0.0, 0.0, 0.0};
             double zi[4] = {0.0, 0.0, 0.0, 0.0};
@@ -1589,6 +1621,4 @@ inline void apply_functorial_colimit_reweight(
         scored.resize(keep);
         return scored;
     }
-
-
 } // namespace pmad

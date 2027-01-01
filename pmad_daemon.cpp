@@ -136,8 +136,8 @@ int main(int argc, char** argv) {
                 std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
                 continue;
             }
-            it->second->episode_bank.clear();
-            it->second->tok_to_episodes.clear();
+            
+            it->second->clear_episodes();
             std::cout << "{\"status\":\"ok\",\"cmd\":\"CLEAR_EPISODES\",\"name\":\"" << name << "\"}\n" << std::flush;
         } else if (cmd == "LEARN_STREAM") {
             std::string name;
@@ -181,39 +181,22 @@ int main(int argc, char** argv) {
             auto& c = *it->second;
             c.ingest_tokens(toks, 1.0, false); // Train parametric weights once
             if (toks.size() >= 8 && toks.size() <= 2048) {
-                pmad::PMADCartridge::AssociativeEpisode ep;
                 // Compute cue spinor over the Question prefix (up to "\nAnswer:")
                 int colon_tok = toks[1];
                 size_t q_end = toks.size();
                 for (size_t i = 2; i + 1 < toks.size(); ++i) {
                     if (toks[i] == colon_tok) { q_end = i + 1; break; }
                 }
+                auto raw_cue = c.compute_cue_spinor(toks.data(), q_end);
+                std::vector<pmad::Quat16> q16_cue(raw_cue.size());
+                for (size_t j = 0; j < raw_cue.size(); ++j) q16_cue[j] = pmad::q_to_16(raw_cue[j]);
+
                 // Store FULL Question + Answer tokens so tok_to_episodes indexes Question keywords
                 // AND ep_ctx provides a complete 1-shot Q&A example!
-                ep.tokens.reserve(toks.size());
-                
-                auto raw_cue = c.compute_cue_spinor(toks.data(), q_end);
-                ep.attr_spin.resize(raw_cue.size());
-                for (size_t j = 0; j < raw_cue.size(); ++j) ep.attr_spin[j] = pmad::q_to_16(raw_cue[j]);
-
-                for (int tk : toks) ep.tokens.push_back(std::max(0, std::min(c.V - 1, tk)));
-
-                if (c.episode_bank.size() >= 200000) {
-                    c.episode_bank.erase(c.episode_bank.begin());
-                    c.episode_bank.push_back(std::move(ep));
-                    c.rebuild_episode_index();
-                } else {
-                    uint32_t new_id = static_cast<uint32_t>(c.episode_bank.size());
-                    c.episode_bank.push_back(std::move(ep));
-                    std::vector<int> seen;
-                    for (int t : c.episode_bank.back().tokens) {
-                        if (t >= 0 && t < c.V && c.p_uni[t] <= 0.012 &&
-                            std::find(seen.begin(), seen.end(), t) == seen.end()) {
-                            seen.push_back(t);
-                            c.tok_to_episodes[t].push_back(new_id);
-                        }
-                    }
-                }
+                std::vector<int> clamped_toks;
+                clamped_toks.reserve(toks.size());
+                for (int tk : toks) clamped_toks.push_back(std::max(0, std::min(c.V - 1, tk)));
+                c.append_episode(q16_cue, clamped_toks.data(), clamped_toks.size());
             }
             std::cout << "{\"status\":\"ok\",\"cmd\":\"LEARN_QA\",\"name\":\"" << name
                       << "\",\"tokens\":" << toks.size() << "}\n" << std::flush;
@@ -431,10 +414,10 @@ int main(int argc, char** argv) {
                 for (const auto& kv : cartridges) {
                     const auto& cart = *kv.second;
                     double w_cart = cart_weight[kv.first];
-                    if (w_cart < 1e-4 || cart.episode_bank.empty()) continue;
-                    
+                    const size_t P_bank = cart.num_episodes();
+                    if (w_cart < 1e-4 || P_bank == 0) continue;
+
                     // Self-tuning harmonic resolution & logarithmic relaxation budget with early convergence exit
-                    const size_t P_bank = cart.episode_bank.size();
                     const int H_harm = std::min(8, std::max(4, static_cast<int>(2.0 + std::log10(std::max<size_t>(10, P_bank)))));
                     const int max_rsteps = std::min(24, std::max(8, static_cast<int>(6.0 + 2.0 * std::log2(std::max<size_t>(2, P_bank)))));
                     double harm_w[8] = {0.0};
@@ -458,15 +441,19 @@ int main(int argc, char** argv) {
                     // Symmetric F1 subword-chain overlap against episode's declaration header
                     for (size_t ci = 0; ci < C_sz; ++ci) {
                         uint32_t p = cand_eps[ci];
-                        const auto& ep_toks = cart.episode_bank[p].tokens;
-                        size_t header_end = std::min<size_t>(32, ep_toks.size());
+                        uint32_t ep_beg = cart.ep_row_ptr[p];
+                        uint32_t ep_end = cart.ep_row_ptr[p + 1];
+                        size_t ep_len = ep_end - ep_beg;
+                        const int32_t* ep_toks = &cart.ep_tok_pool[ep_beg];
+
+                        size_t header_end = std::min<size_t>(32, ep_len);
                         size_t ep_header_cnt = 0;
                         for (size_t ei = 0; ei < header_end; ++ei) {
                             int et = ep_toks[ei];
                             if (ei >= 3 && cart.p_uni[et] > 0.004) { header_end = ei; break; }
                             if (cart.p_uni[et] <= 0.012) ep_header_cnt++;
                         }
-                        size_t search_lim = gen_so_far.empty() ? header_end : ep_toks.size();
+                        size_t search_lim = gen_so_far.empty() ? header_end : ep_len;
                         int best_run = 0;
                         for (size_t qi = 0; qi < q_chain.size(); ++qi) {
                             for (size_t ei = 0; ei < search_lim; ++ei) {
@@ -488,11 +475,11 @@ int main(int argc, char** argv) {
                         double max_s = -1e30;
                         for (size_t ci = 0; ci < C_sz; ++ci) {
                             uint32_t p = cand_eps[ci];
-                            const auto& attr = cart.episode_bank[p].attr_spin;
-                            if (static_cast<int>(attr.size()) < N_sp) continue;
+                            if ((static_cast<size_t>(p) + 1) * N_sp > cart.ep_spin_pool.size()) continue;
+                            const pmad::Quat16* attr = &cart.ep_spin_pool[static_cast<size_t>(p) * N_sp];
                             double zr[8] = {0.0}, zi[8] = {0.0};
                             for (int j = 0; j < N_sp; ++j) {
-                              pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(pmad::q_from_16(attr[j])));
+                                pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(pmad::q_from_16(attr[j])));
                                 double c1 = dq.w;
                                 double s1 = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
                                 double ch = c1, sh = s1;
@@ -523,7 +510,8 @@ int main(int argc, char** argv) {
                         double max_shift = 0.0;
                         for (size_t ci = 0; ci < C_sz; ++ci) {
                             if (pi_p[ci] < 0.05) continue;
-                            const auto& attr = cart.episode_bank[cand_eps[ci]].attr_spin;
+                            uint32_t p = cand_eps[ci];
+                            const pmad::Quat16* attr = &cart.ep_spin_pool[static_cast<size_t>(p) * N_sp];
                             double step_alpha = std::min(0.45, 0.25 * pi_p[ci]);
                             for (int j = 0; j < N_sp; ++j) {
                                 pmad::Quat old_q = phi_q[j];
@@ -538,24 +526,27 @@ int main(int argc, char** argv) {
                         beta = std::min(250.0, beta * 1.25);
                     }
 
-
                     // Causal Left-to-Right Order Alignment
                     for (size_t ci = 0; ci < C_sz; ++ci) {
                         if (pi_p[ci] < 0.12) continue;
-                        const auto& toks = cart.episode_bank[cand_eps[ci]].tokens;
-                        if (toks.empty()) continue;
+                        uint32_t p = cand_eps[ci];
+                        uint32_t ep_beg = cart.ep_row_ptr[p];
+                        uint32_t ep_end = cart.ep_row_ptr[p + 1];
+                        size_t ep_len = ep_end - ep_beg;
+                        if (ep_len == 0) continue;
+                        const int32_t* toks = &cart.ep_tok_pool[ep_beg];
 
                         if (step_idx == 0) {
                             scores_out[toks[0]] += w_cart * pi_p[ci] * 35.0;
-                            if (toks.size() > 1) scores_out[toks[1]] += w_cart * pi_p[ci] * 12.0;
+                            if (ep_len > 1) scores_out[toks[1]] += w_cart * pi_p[ci] * 12.0;
                             continue;
                         }
 
-                        size_t best_next_idx = std::min(toks.size() - 1, static_cast<size_t>(step_idx));
+                        size_t best_next_idx = std::min(ep_len - 1, static_cast<size_t>(step_idx));
                         int best_suffix_len = 0;
                         double best_align_score = -1.0;
 
-                        for (size_t end_i = 0; end_i + 1 < toks.size(); ++end_i) {
+                        for (size_t end_i = 0; end_i + 1 < ep_len; ++end_i) {
                             int match_len = 0;
                             while (match_len < static_cast<int>(gen_so_far.size()) &&
                                    match_len <= static_cast<int>(end_i) &&
@@ -574,7 +565,7 @@ int main(int argc, char** argv) {
                         }
 
                         double order_boost = (best_suffix_len > 0) ? (15.0 * best_align_score) : 6.0;
-                        if (pi_p[ci] >= 0.45 && (best_next_idx >= toks.size() - 1 || step_idx >= static_cast<int>(toks.size()))) {
+                        if (pi_p[ci] >= 0.45 && (best_next_idx >= ep_len - 1 || step_idx >= static_cast<int>(ep_len))) {
                             episode_completed = true;
                         }
 
@@ -870,11 +861,13 @@ int main(int argc, char** argv) {
             std::cout << "{\"status\":\"ok\",\"cmd\":\"FUNCTOR_MAP\",\"matches\":[";
             for (size_t i = 0; i < matches.size(); ++i) {
                 if (i > 0) std::cout << ",";
-                const auto& ep_t = it->second->episode_bank[matches[i].second].tokens;
+                uint32_t ep_id = matches[i].second;
+                uint32_t beg = it->second->ep_row_ptr[ep_id];
+                uint32_t end = it->second->ep_row_ptr[ep_id + 1];
                 std::cout << "{\"score\":" << std::fixed << std::setprecision(4) << matches[i].first << ",\"tokens\":[";
-                for (size_t k = 0; k < ep_t.size(); ++k) {
-                    if (k > 0) std::cout << ",";
-                    std::cout << ep_t[k];
+                for (uint32_t k = beg; k < end; ++k) {
+                    if (k > beg) std::cout << ",";
+                    std::cout << it->second->ep_tok_pool[k];
                 }
                 std::cout << "]}";
             }
@@ -1178,11 +1171,14 @@ int main(int argc, char** argv) {
             for (size_t r = 0; r < 2048; ++r) {
                 if (r < pos_matches.size()) {
                     double ep_sc = pos_matches[r].first * (1.0 / (1.0 + 0.15 * static_cast<double>(r)));
-                    const auto& ep_t = pos_c.episode_bank[pos_matches[r].second].tokens;
-                    for (int tid : ep_t) {
+                    uint32_t ep_id = pos_matches[r].second;
+                    uint32_t beg = pos_c.ep_row_ptr[ep_id];
+                    uint32_t end = pos_c.ep_row_ptr[ep_id + 1];
+                    for (uint32_t idx = beg; idx < end; ++idx) {
+                        int tid = pos_c.ep_tok_pool[idx];
                         if (tid >= 0 && tid < pos_c.V) t_map[tid] += ep_sc;
                         if (tid >= 0 && static_cast<size_t>(tid) < tok_word_hashes.size()) {
-                           for (uint64_t wh : tok_word_hashes[tid]) w_map[wh] += ep_sc;
+                            for (uint64_t wh : tok_word_hashes[tid]) w_map[wh] += ep_sc;
                         }
                     }
                 }
@@ -1217,8 +1213,11 @@ int main(int argc, char** argv) {
                 std::unordered_map<uint64_t, double> nw_map;
                 for (size_t r = 0; r < neg_matches.size(); ++r) {
                     double ep_sc = neg_matches[r].first * (1.0 / (1.0 + 0.15 * static_cast<double>(r)));
-                    const auto& ep_t = neg_c->episode_bank[neg_matches[r].second].tokens;
-                    for (int tid : ep_t) {
+                    uint32_t ep_id = neg_matches[r].second;
+                    uint32_t beg = neg_c->ep_row_ptr[ep_id];
+                    uint32_t end = neg_c->ep_row_ptr[ep_id + 1];
+                    for (uint32_t idx = beg; idx < end; ++idx) {
+                        int tid = neg_c->ep_tok_pool[idx];
                         if (tid >= 0 && tid < neg_c->V) {
                             nt_map[tid] += ep_sc;
                             if (static_cast<size_t>(tid) < tok_word_hashes.size()) {
@@ -1242,19 +1241,19 @@ int main(int argc, char** argv) {
                 }
             }
 
-
             // Emit top-3 positive & top-3 negative episodes + tres_k + ntres in one compact JSON response
             std::cout << "{\"status\":\"ok\",\"top1_pos\":" << std::fixed << std::setprecision(6) << top1_pos
                       << ",\"top1_neg\":" << top1_neg << ",\"top3_pos\":[";
             size_t n_p3 = std::min<size_t>(3, pos_matches.size());
             for (size_t i = 0; i < n_p3; ++i) {
                 if (i > 0) std::cout << ",";
-                const auto& ep_t = pos_c.episode_bank[pos_matches[i].second].tokens;
-                size_t lim = std::min<size_t>(80, ep_t.size());
+                uint32_t ep_id = pos_matches[i].second;
+                uint32_t beg = pos_c.ep_row_ptr[ep_id];
+                uint32_t end = std::min<uint32_t>(pos_c.ep_row_ptr[ep_id + 1], beg + 80);
                 std::cout << "{\"score\":" << pos_matches[i].first << ",\"tokens\":[";
-                for (size_t k = 0; k < lim; ++k) {
-                    if (k > 0) std::cout << ",";
-                    std::cout << ep_t[k];
+                for (uint32_t k = beg; k < end; ++k) {
+                    if (k > beg) std::cout << ",";
+                    std::cout << pos_c.ep_tok_pool[k];
                 }
                 std::cout << "]}";
             }
@@ -1262,15 +1261,17 @@ int main(int argc, char** argv) {
             size_t n_n3 = std::min<size_t>(3, neg_matches.size());
             for (size_t i = 0; i < n_n3; ++i) {
                 if (i > 0) std::cout << ",";
-                const auto& ep_t = neg_c->episode_bank[neg_matches[i].second].tokens;
-                size_t lim = std::min<size_t>(80, ep_t.size());
+                uint32_t ep_id = neg_matches[i].second;
+                uint32_t beg = neg_c->ep_row_ptr[ep_id];
+                uint32_t end = std::min<uint32_t>(neg_c->ep_row_ptr[ep_id + 1], beg + 80);
                 std::cout << "{\"score\":" << neg_matches[i].first << ",\"tokens\":[";
-                for (size_t k = 0; k < lim; ++k) {
-                    if (k > 0) std::cout << ",";
-                    std::cout << ep_t[k];
+                for (uint32_t k = beg; k < end; ++k) {
+                    if (k > beg) std::cout << ",";
+                    std::cout << neg_c->ep_tok_pool[k];
                 }
                 std::cout << "]}";
             }
+
             
             std::cout << "],\"nwres\":[" << nwres[0] << "," << nwres[1] << "," << nwres[2] << "," << nwres[3]
                  << "],\"ntres\":[" << ntres[0] << "," << ntres[1] << "," << ntres[2] << "," << ntres[3] << "],\"wres\":[";

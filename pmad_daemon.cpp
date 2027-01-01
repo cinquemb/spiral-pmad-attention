@@ -50,6 +50,8 @@ int main(int argc, char** argv) {
 
     std::unordered_map<std::string, std::unique_ptr<pmad::PMADCartridge>> cartridges;
     std::mt19937 rng(2026);
+    std::vector<std::vector<uint64_t>> tok_word_hashes;
+
 
     // Optional CLI preload: ./pmad_daemon name1:path1.pmad name2:path2.pmad
     for (int i = 1; i < argc; ++i) {
@@ -1101,6 +1103,203 @@ int main(int argc, char** argv) {
             }
 
             std::cout << "{\"status\":\"ok\",\"cmd\":\"UNLEARN_NEG\",\"name\":\"" << name << "\"}\n" << std::flush;
+        } else if (cmd == "SCORE_MMLU_QUERY") {
+            // Format: SCORE_MMLU_QUERY <pos_cart> <neg_cart_or_none> <q_len> <q_ids...> | <c0_len> <c0...> <c1_len> <c1...> <c2_len> <c2...> <c3_len> <c3...>
+            std::string pos_name, neg_name;
+            size_t q_len = 0;
+            iss >> pos_name >> neg_name >> q_len;
+            auto it_pos = cartridges.find(pos_name);
+            if (it_pos == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown pos cartridge\"}\n" << std::flush;
+                continue;
+            }
+            auto& pos_c = *it_pos->second;
+            const pmad::PMADCartridge* neg_c = nullptr;
+            if (neg_name != "none") {
+                auto it_neg = cartridges.find(neg_name);
+                if (it_neg != cartridges.end()) neg_c = it_neg->second.get();
+            }
+
+            std::vector<int> q_toks(q_len);
+            for (size_t i = 0; i < q_len; ++i) iss >> q_toks[i];
+            std::string bar;
+            iss >> bar; // "|"
+
+            std::array<std::vector<int>, 4> ch_toks;
+            for (int c_i = 0; c_i < 4; ++c_i) {
+                size_t clen = 0;
+                iss >> clen;
+                ch_toks[c_i].resize(clen);
+                for (size_t k = 0; k < clen; ++k) iss >> ch_toks[c_i][k];
+            }
+
+            // 1. In-memory SU(2) spinor projection over positive & negative episode banks
+            auto pos_matches = pmad::functor_project_episodes(pos_c, q_toks, 2048);
+            double top1_pos = pos_matches.empty() ? 0.0 : pos_matches[0].first;
+
+            std::vector<std::pair<double, uint32_t>> neg_matches;
+            double top1_neg = 0.0;
+            if (neg_c) {
+                neg_matches = pmad::functor_project_episodes(*neg_c, q_toks, 2048);
+                if (!neg_matches.empty()) top1_neg = neg_matches[0].first;
+            }
+
+            // 2. Accumulate token-level resonance across all 128 K-checkpoints (1, 17, ..., 2033) directly in C++
+            std::vector<double> t_map(pos_c.V, 0.0);
+            std::array<std::array<double, 4>, 128> tres_k{};
+            std::vector<int> tok_df(pos_c.V, 0);
+            std::unordered_map<uint64_t, double> w_map;
+            std::array<std::array<double, 4>, 128> wres_k{};
+            std::array<std::vector<uint64_t>, 4> ch_whashes;
+            std::unordered_map<uint64_t, int> word_df;
+            for (int c_i = 0; c_i < 4; ++c_i) {
+                std::vector<uint64_t> uw;
+                for (int tid : ch_toks[c_i]) {
+                    if (tid >= 0 && static_cast<size_t>(tid) < tok_word_hashes.size()) {
+                        for (uint64_t wh : tok_word_hashes[tid]) uw.push_back(wh);
+                    }
+                }
+                std::sort(uw.begin(), uw.end());
+                uw.erase(std::unique(uw.begin(), uw.end()), uw.end());
+                ch_whashes[c_i] = uw;
+                for (uint64_t wh : uw) word_df[wh]++;
+            }
+
+
+            for (int c_i = 0; c_i < 4; ++c_i) {
+                std::vector<int> uniq = ch_toks[c_i];
+                std::sort(uniq.begin(), uniq.end());
+                uniq.erase(std::unique(uniq.begin(), uniq.end()), uniq.end());
+                for (int tid : uniq) {
+                    if (tid >= 0 && tid < pos_c.V) tok_df[tid]++;
+                }
+            }
+
+            for (size_t r = 0; r < 2048; ++r) {
+                if (r < pos_matches.size()) {
+                    double ep_sc = pos_matches[r].first * (1.0 / (1.0 + 0.15 * static_cast<double>(r)));
+                    const auto& ep_t = pos_c.episode_bank[pos_matches[r].second].tokens;
+                    for (int tid : ep_t) {
+                        if (tid >= 0 && tid < pos_c.V) t_map[tid] += ep_sc;
+                        if (tid >= 0 && static_cast<size_t>(tid) < tok_word_hashes.size()) {
+                           for (uint64_t wh : tok_word_hashes[tid]) w_map[wh] += ep_sc;
+                        }
+                    }
+                }
+                if ((r & 15u) == 0u) {
+                    size_t ki = r >> 4;
+                    bool past_end = (r >= pos_matches.size());
+                    for (int c_i = 0; c_i < 4; ++c_i) {
+                        double acc = 0.0;
+                        for (int tid : ch_toks[c_i]) {
+                            if (tid >= 0 && tid < pos_c.V) {
+                                acc += past_end ? (t_map[tid] / std::max(1, tok_df[tid])) : t_map[tid];
+                            }
+                        }
+                        tres_k[ki][c_i] = acc / std::max<size_t>(1, ch_toks[c_i].size());
+                        double wacc = 0.0;
+                        for (uint64_t wh : ch_whashes[c_i]) {
+                            auto it_w = w_map.find(wh);
+                            if (it_w != w_map.end()) {
+                                wacc += past_end ? (it_w->second / std::max(1, word_df[wh])) : it_w->second;
+                            }
+                        }
+                        wres_k[ki][c_i] = wacc / std::max<size_t>(1, ch_whashes[c_i].size());
+                    }
+                }
+            }
+
+            // Negative distractor token- & word-level resonance
+            std::array<double, 4> ntres{0.0, 0.0, 0.0, 0.0};
+            std::array<double, 4> nwres{0.0, 0.0, 0.0, 0.0};
+            if (neg_c && !neg_matches.empty()) {
+                std::vector<double> nt_map(neg_c->V, 0.0);
+                std::unordered_map<uint64_t, double> nw_map;
+                for (size_t r = 0; r < neg_matches.size(); ++r) {
+                    double ep_sc = neg_matches[r].first * (1.0 / (1.0 + 0.15 * static_cast<double>(r)));
+                    const auto& ep_t = neg_c->episode_bank[neg_matches[r].second].tokens;
+                    for (int tid : ep_t) {
+                        if (tid >= 0 && tid < neg_c->V) {
+                            nt_map[tid] += ep_sc;
+                            if (static_cast<size_t>(tid) < tok_word_hashes.size()) {
+                                for (uint64_t wh : tok_word_hashes[tid]) nw_map[wh] += ep_sc;
+                            }
+                        }
+                    }
+                }
+                for (int c_i = 0; c_i < 4; ++c_i) {
+                    double acc = 0.0;
+                    for (int tid : ch_toks[c_i]) {
+                        if (tid >= 0 && tid < neg_c->V) acc += nt_map[tid];
+                    }
+                    ntres[c_i] = acc / std::max<size_t>(1, ch_toks[c_i].size());
+                    double wacc = 0.0;
+                    for (uint64_t wh : ch_whashes[c_i]) {
+                        auto it_nw = nw_map.find(wh);
+                        if (it_nw != nw_map.end()) wacc += it_nw->second;
+                    }
+                    nwres[c_i] = wacc / std::max<size_t>(1, ch_whashes[c_i].size());
+                }
+            }
+
+
+            // Emit top-3 positive & top-3 negative episodes + tres_k + ntres in one compact JSON response
+            std::cout << "{\"status\":\"ok\",\"top1_pos\":" << std::fixed << std::setprecision(6) << top1_pos
+                      << ",\"top1_neg\":" << top1_neg << ",\"top3_pos\":[";
+            size_t n_p3 = std::min<size_t>(3, pos_matches.size());
+            for (size_t i = 0; i < n_p3; ++i) {
+                if (i > 0) std::cout << ",";
+                const auto& ep_t = pos_c.episode_bank[pos_matches[i].second].tokens;
+                size_t lim = std::min<size_t>(80, ep_t.size());
+                std::cout << "{\"score\":" << pos_matches[i].first << ",\"tokens\":[";
+                for (size_t k = 0; k < lim; ++k) {
+                    if (k > 0) std::cout << ",";
+                    std::cout << ep_t[k];
+                }
+                std::cout << "]}";
+            }
+            std::cout << "],\"top3_neg\":[";
+            size_t n_n3 = std::min<size_t>(3, neg_matches.size());
+            for (size_t i = 0; i < n_n3; ++i) {
+                if (i > 0) std::cout << ",";
+                const auto& ep_t = neg_c->episode_bank[neg_matches[i].second].tokens;
+                size_t lim = std::min<size_t>(80, ep_t.size());
+                std::cout << "{\"score\":" << neg_matches[i].first << ",\"tokens\":[";
+                for (size_t k = 0; k < lim; ++k) {
+                    if (k > 0) std::cout << ",";
+                    std::cout << ep_t[k];
+                }
+                std::cout << "]}";
+            }
+            
+            std::cout << "],\"nwres\":[" << nwres[0] << "," << nwres[1] << "," << nwres[2] << "," << nwres[3]
+                 << "],\"ntres\":[" << ntres[0] << "," << ntres[1] << "," << ntres[2] << "," << ntres[3] << "],\"wres\":[";
+            for (size_t ki = 0; ki < 128; ++ki) {
+                if (ki > 0) std::cout << ",";
+                std::cout << "[" << wres_k[ki][0] << "," << wres_k[ki][1] << "," << wres_k[ki][2] << "," << wres_k[ki][3] << "]";
+            }
+            std::cout << "],\"tres\":[";
+            for (size_t ki = 0; ki < 128; ++ki) {
+                if (ki > 0) std::cout << ",";
+                std::cout << "[" << tres_k[ki][0] << "," << tres_k[ki][1] << "," << tres_k[ki][2] << "," << tres_k[ki][3] << "]";
+            }
+            std::cout << "]}\n" << std::flush;
+
+     } else if (cmd == "SET_WORD_HASHES") {
+         // Format: SET_WORD_HASHES <V> <tid0> <n_h0> <h0_0> ...
+         size_t v_sz = 0;
+         iss >> v_sz;
+         tok_word_hashes.assign(v_sz, {});
+         size_t tid = 0, nh = 0;
+         while (iss >> tid >> nh) {
+             if (tid < v_sz) tok_word_hashes[tid].resize(nh);
+             for (size_t k = 0; k < nh; ++k) {
+                 uint64_t hv = 0;
+                 iss >> hv;
+                 if (tid < v_sz) tok_word_hashes[tid][k] = hv;
+             }
+         }
+         std::cout << "{\"status\":\"ok\",\"cmd\":\"SET_WORD_HASHES\",\"V\":" << v_sz << "}\n" << std::flush;
 
       }
 

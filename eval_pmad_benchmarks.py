@@ -293,7 +293,8 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
 def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) -> dict:
     import gc
     import random
-    from collections import Counter, defaultdict
+    import zlib
+    from collections import defaultdict
     import numpy as np
     from datasets import load_dataset
 
@@ -337,7 +338,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         r"|(?P<pct>(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*%)"
         r"|(?P<num>(?<![A-Za-z0-9_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![A-Za-z0-9_]))"
     )
-    ep_item_re = re.compile(r'\{"score":([0-9.eE+-]+),"tokens":\[([0-9,]*)\]\}')
 
     def delex_q_and_choices(q_raw: str, ch_list: list[str]) -> tuple[str, list[str]]:
         if not num_re.search(q_raw):
@@ -380,7 +380,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     null_pref_ids = [min(i, vocab_cap - 1) for i in tok.encode("Answer:", add_special_tokens=False)]
 
     k_list = list(range(1, 2048, 16))
-    k_set_lookup = {k: ki for ki, k in enumerate(k_list)}
 
     all_pmi = np.zeros((len(subset), 4), dtype=np.float64)
     all_wres = np.zeros((len(subset), len(k_list), 4), dtype=np.float64)
@@ -391,6 +390,15 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     top1_pos_res = np.zeros(len(subset), dtype=np.float64)
     top1_neg_res = np.zeros(len(subset), dtype=np.float64)
     golds = np.zeros(len(subset), dtype=np.int64)
+
+    # Register vocabulary word hashes in C++ once so all 2,048 episodes vote on whole words in C++
+    parts = [f"SET_WORD_HASHES {vocab_cap}"]
+    for tid in range(vocab_cap):
+        ws = [w for w in re.findall(r"[a-z]{3,}", tok.decode([tid]).lower()) if w not in STOP_FILLER]
+        if ws:
+            hs = [zlib.crc32(w.encode("utf-8")) & 0xFFFFFFFF for w in ws]
+            parts.append(f"{tid} {len(hs)} " + " ".join(map(str, hs)))
+    send_cmd(proc, " ".join(parts))
 
     latencies = []
     for idx, row in enumerate(subset):
@@ -405,7 +413,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         q_only_ids = [min(i, vocab_cap - 1) for i in tok.encode(q_fmt, add_special_tokens=False)]
 
         ch_id_lists = []
-        ch_words_list = []
         for ch_txt in choices_fmt:
             c_ids = [min(i, vocab_cap - 1) for i in tok.encode(" " + ch_txt, add_special_tokens=False)]
             if not c_ids:
@@ -413,110 +420,30 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             if not c_ids:
                 c_ids = [0]
             ch_id_lists.append([tid for tid in c_ids if tid >= 0])
-            ch_words_list.append({w for w in re.findall(r"[a-z]{3,}", ch_txt.lower()) if w not in STOP_FILLER})
 
-        # Stream-read raw JSON line without allocating nested dicts via json.loads
-        proc.stdin.write("FUNCTOR_MAP reasoning-mmlu " + " ".join(map(str, q_only_ids)) + "\n")
-        proc.stdin.flush()
-        raw_fm_line = proc.stdout.readline()
-        if not raw_fm_line:
-            raise RuntimeError("pmad_daemon exited unexpectedly")
+        # Single C++ roundtrip: SU(2) spinor projection + 128-K token & word resonance + top-3 episodes
+        ch_payload = " ".join(f"{len(ct)} " + " ".join(map(str, ct)) for ct in ch_id_lists)
+        q_res = send_cmd(
+            proc,
+            f"SCORE_MMLU_QUERY reasoning-mmlu neg-mmlu {len(q_only_ids)} "
+            + " ".join(map(str, q_only_ids))
+            + " | "
+            + ch_payload,
+        )
 
-        # Query negative distractor cartridge if loaded
-        proc.stdin.write("FUNCTOR_MAP neg-mmlu " + " ".join(map(str, q_only_ids)) + "\n")
-        proc.stdin.flush()
-        raw_neg_line = proc.stdout.readline()
-        if raw_neg_line and '"status":"ok"' in raw_neg_line:
-            nw_map: dict[str, float] = {}
-            nt_map: dict[int, float] = {}
-            n_rank = 0
-            for m_obj in ep_item_re.finditer(raw_neg_line):
-                if n_rank >= 2048:
-                    break
-                toks_str = m_obj.group(2)
-                if toks_str:
-                    raw_n_sc = float(m_obj.group(1))
-                    if n_rank == 0:
-                        top1_neg_res[idx] = raw_n_sc
-                    ep_toks = [int(x) for x in toks_str.split(",")]
-                    ep_sc = raw_n_sc * (1.0 / (1.0 + 0.15 * n_rank))
-                    full_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
-                    for tid in ep_toks:
-                        if tid >= 0:
-                            nt_map[tid] = nt_map.get(tid, 0.0) + ep_sc
-                    for w in re.findall(r"[a-z]{3,}", full_dec.lower()):
-                        if w not in STOP_FILLER:
-                            nw_map[w] = nw_map.get(w, 0.0) + ep_sc
-                n_rank += 1
-            for c_i in range(4):
-                cw = ch_words_list[c_i]
-                ct = ch_id_lists[c_i]
-                all_nwres[idx, c_i] = sum(nw_map.get(w, 0.0) for w in cw) / max(1, len(cw))
-                all_ntres[idx, c_i] = sum(nt_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
-        del raw_neg_line
+        top1_pos_res[idx] = float(q_res.get("top1_pos", 0.0))
+        top1_neg_res[idx] = float(q_res.get("top1_neg", 0.0))
+        all_wres[idx] = np.array(q_res["wres"], dtype=np.float64)
+        all_tres[idx] = np.array(q_res["tres"], dtype=np.float64)
+        all_nwres[idx] = np.array(q_res["nwres"], dtype=np.float64)
+        all_ntres[idx] = np.array(q_res["ntres"], dtype=np.float64)
 
-        # Multi-hop CSR spreading activation (H = 1..5)
-        hop_res = send_cmd(proc, "SPREAD_HOPS reasoning-mmlu 5 " + " ".join(map(str, q_only_ids))).get("hops") or []
-        for h_i in range(5):
-            h_map = dict(hop_res[h_i]) if h_i < len(hop_res) else {}
-            for c_i, ct in enumerate(ch_id_lists):
-                all_hops[idx, h_i, c_i] = sum(h_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
-
-        top3_ep_decs: list[str] = []
-        w_map: dict[str, float] = {}
-        t_map: dict[int, float] = {}
-        rank_i = 0
-
-        # Count how many of the 4 choices (1..4) contain each token/word, and downweight shared distractor terms
-        tok_df = Counter(tid for c_ids in ch_id_lists for tid in set(c_ids))
-        word_df = Counter(w for cw in ch_words_list for w in cw)
-
-        for m_obj in ep_item_re.finditer(raw_fm_line):
-            if rank_i >= 2048:
-                break
-            toks_str = m_obj.group(2)
-            if toks_str:
-                raw_p_sc = float(m_obj.group(1))
-                if rank_i == 0:
-                    top1_pos_res[idx] = raw_p_sc
-                ep_toks = [int(x) for x in toks_str.split(",")]
-                ep_sc = raw_p_sc * (1.0 / (1.0 + 0.15 * rank_i))
-                full_dec = tok.decode(ep_toks, skip_special_tokens=True).strip()
-                if len(top3_ep_decs) < 3 and full_dec:
-                    top3_ep_decs.append(tok.decode(ep_toks[:80], skip_special_tokens=True).strip())
-
-                ans_part = full_dec
-                ans_toks = tok.encode(ans_part, add_special_tokens=False)
-
-                for tid in ans_toks:
-                    if tid >= 0:
-                        t_map[tid] = t_map.get(tid, 0.0) + ep_sc
-                for w in re.findall(r"[a-z]{3,}", ans_part.lower()):
-                    if w not in STOP_FILLER:
-                        w_map[w] = w_map.get(w, 0.0) + ep_sc
-
-            k_cur = rank_i + 1
-            ki = k_set_lookup.get(k_cur)
-            if ki is not None:
-                for c_i in range(4):
-                    cw = ch_words_list[c_i]
-                    ct = ch_id_lists[c_i]
-                    all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) for w in cw) / max(1, len(cw))
-                    all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) for tid in ct) / max(1, len(ct))
-
-            rank_i += 1
-
-        while rank_i < 2048:
-            ki = k_set_lookup.get(rank_i + 1)
-            if ki is not None:
-                for c_i in range(4):
-                    cw = ch_words_list[c_i]
-                    ct = ch_id_lists[c_i]
-                    all_wres[idx, ki, c_i] = sum(w_map.get(w, 0.0) / word_df[w] for w in cw) / max(1, len(cw))
-                    all_tres[idx, ki, c_i] = sum(t_map.get(tid, 0.0) / tok_df[tid] for tid in ct) / max(1, len(ct))
-
-            rank_i += 1
-        del raw_fm_line
+        top3_ep_decs = [
+            tok.decode(m_obj["tokens"], skip_special_tokens=True).strip()
+            for m_obj in (q_res.get("top3_pos") or [])
+            if m_obj.get("tokens")
+        ]
+        top3_ep_decs = [d for d in top3_ep_decs if d]
 
         # Score choices against the top-3 spinor-resonant attractor episodes alone (omitting {q_fmt})
         ep_ctx = ("\n\n".join(top3_ep_decs) + "\n\n") if top3_ep_decs else ""
@@ -560,7 +487,7 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     all_tres = all_tres - all_tres.mean(axis=-1, keepdims=True)
     all_wres = all_wres - all_wres.mean(axis=-1, keepdims=True)
 
-    print(f"\n  --- Sweeping K in 1..63 ({len(k_list)} steps) x {len(grid)}x{len(grid)} (a_w, a_t) Grid ---")
+    print(f"\n  --- Sweeping K in 1..2048 ({len(k_list)} steps) x {len(grid)}x{len(grid)} (a_w, a_t) Grid ---")
     for ki, k_val in enumerate(k_list):
         wn = norm01(all_wres[:, ki, :])
         tn = norm01(all_tres[:, ki, :])
@@ -584,9 +511,8 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             best_acc_mat = acc_mat
             best_hits_mat = hits_mat
             best_ki = ki
-            
-        if k_val in (1, 11, 31, 61, 101, 121, 151, 251, 501, 1001, 1501, 2041):
-        #if k_val in (1, 11, 31, 58, 61):
+
+        if k_val in (1, 17, 33, 65, 97, 129, 161, 257, 513, 1009, 1505, 2033):
             print(f"  K={k_val:4d} -> best {k_best_hits}/500 ({100.0 * k_best_hits / len(subset):.2f}%) @ (a_w={k_best_aw:.2f}, a_t={k_best_at:.2f})")
 
     gh, gk, gaw, gat = best_global
@@ -604,17 +530,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
 
     base_opt = pmi_n + gaw * norm01(all_wres[:, best_ki, :]) + gat * norm01(all_tres[:, best_ki, :])
     best_hop_global = (gh, 0, 0.0)
-    print(f"\n  --- Multi-Hop CSR Spreading Activation Sweep (H = 1..5, a_h in 0.00..1.00) ---")
-    for h_i in range(5):
-        hn = norm01(all_hops[:, h_i, :])
-        best_h_hits, best_ah = -1, 0.0
-        for ah in grid:
-            hits = int(np.sum(np.argmax(base_opt + ah * hn, axis=1) == golds))
-            if hits > best_h_hits:
-                best_h_hits, best_ah = hits, float(ah)
-        if best_h_hits > best_hop_global[0]:
-            best_hop_global = (best_h_hits, h_i + 1, best_ah)
-        print(f"  Hop 1..{h_i + 1} -> best {best_h_hits}/500 ({100.0 * best_h_hits / len(subset):.2f}%) @ a_h={best_ah:.2f}")
 
     all_ntres = all_ntres - all_ntres.mean(axis=-1, keepdims=True)
     all_nwres = all_nwres - all_nwres.mean(axis=-1, keepdims=True)
@@ -700,17 +615,16 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     print(f"  Best Spin Gate: {best_spin_hits}/500 ({spin_acc[sb_i, sb_j]:.2f}%) @ (tau_ret={best_tret:.4f}, tau_trap={best_ttrap:+.4f})")
     print(f"  Mean={spin_acc.mean():.2f}% | Median={np.median(spin_acc):.2f}% | IQR=[{np.percentile(spin_acc, 25):.2f}%, {np.percentile(spin_acc, 75):.2f}%]")
 
-     # Raw centered 4-choice vectors (preserving true unnormalized magnitudes before norm01!)
+    # Raw centered 4-choice vectors (preserving true unnormalized magnitudes before norm01!)
     v_pmi = all_pmi - all_pmi.mean(axis=1, keepdims=True)
     v_pos = (all_wres[:, best_ki, :] + all_tres[:, best_ki, :])
     v_pos = v_pos - v_pos.mean(axis=1, keepdims=True)
     v_neg = -(all_nwres + all_ntres)
     v_neg = v_neg - v_neg.mean(axis=1, keepdims=True)
 
-    # Gram-Schmidt orthogonal projection: strip out the shared v_neg subspace, keeping ONLY divergent signal
     neg_norm_sq = np.sum(v_neg * v_neg, axis=1, keepdims=True)
     proj_coeff = np.where(neg_norm_sq > 1e-12, np.sum(v_pos * v_neg, axis=1, keepdims=True) / np.maximum(neg_norm_sq, 1e-12), 0.0)
-    v_div = v_pos - proj_coeff * v_neg  # Strictly orthogonal to v_neg per question!
+    v_div = v_pos - proj_coeff * v_neg
 
     div_n = norm01(v_div)
     best_gs_hits, best_ags = 0, 0.0
@@ -720,7 +634,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
             best_gs_hits, best_ags = h, float(ags)
 
     print(f"  [Gram-Schmidt Divergent Subspace (v_pos perp v_neg)] {pmi_hits}/500 ({pmi_acc:.2f}%) -> {best_gs_hits}/500 ({100.0 * best_gs_hits / len(subset):.2f}%) @ a_div={best_ags:.2f}")
-
 
     mag_pmi = np.linalg.norm(v_pmi, axis=1)
     mag_pos = np.linalg.norm(v_pos, axis=1)
@@ -748,12 +661,10 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
     print(dist_stats("||v_pos||_2", mag_pos))
     print(dist_stats("||v_neg||_2", mag_neg))
 
-    # Relative magnitude z-scores (so raw norms are scale-comparable across questions)
     z_pmi = (mag_pmi - mag_pmi.mean()) / max(1e-12, mag_pmi.std())
     z_pos = (mag_pos - mag_pos.mean()) / max(1e-12, mag_pos.std())
     z_neg = (mag_neg - mag_neg.mean()) / max(1e-12, mag_neg.std())
 
-    # Signed hyper-angle + magnitude router across (b_ang, b_mag)
     best_sm_hits, best_bang, best_bmag = 0, 0.0, 0.0
     for b_ang in np.round(np.arange(-2.0, 2.05, 0.2), 2):
         for b_mag in np.round(np.arange(0.0, 2.05, 0.2), 2):
@@ -767,7 +678,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
 
     print(f"  [Signed Hyper-Angle x Magnitude Router] {best_sm_hits}/500 ({100.0 * best_sm_hits / len(subset):.2f}%) @ (b_ang={best_bang:+.2f}, b_mag={best_bmag:+.2f})")
 
-    # Apply -neg ONLY when pos and -neg diverge (cos(pos, -neg) > tau_div, ~11.2% of questions!)
     best_div_hits, best_tdiv, best_adiv = gh, 0.0, 0.0
     for tdiv in np.round(np.arange(-0.20, 0.85, 0.05), 2):
         div_mask = (cos_pos_neg > tdiv)[:, None]
@@ -816,8 +726,6 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         "best_a_h": best_ah_val,
         "avg_ms": round(avg_ms, 2),
     }
-
-
 
 def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> dict:
     import fractions, decimal
@@ -897,6 +805,8 @@ def eval_gsm8k(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int) -> di
 
     correct = 0
     latencies = list()
+
+
     for idx, row in enumerate(subset):
         q = row["question"].strip()
         gold_m = re.search(r"####\s*([-0-9,\.]+)", row["answer"])

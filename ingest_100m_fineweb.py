@@ -18,15 +18,19 @@ from datasets import load_dataset
 from transformers import AutoTokenizer
 
 DEF_PAT = re.compile(
-    r"^([A-Z][A-Za-z0-9\s\-\(\)/',]{2,65}?)\s+"
-    r"(is|are|was|were|refers to|is defined as|denotes|represents|consists of|occurs when|causes|produces|converts)\s+"
+    r"^(?:(?:In|During|Within|Under|For)\s+[A-Za-z0-9\s\-]{2,35},\s+)?"
+    r"([A-Za-z][A-Za-z0-9\s\-\(\)/',]{2,65}?)\s+"
+    r"(is|are|was|were|refers to|is defined as|denotes|represents|consists of|occurs when|"
+    r"causes|produces|converts|enables|prevents|requires|contains|measures|regulates|"
+    r"forms|divides into|depends on|leads to)\s+"
     r"(.{25,240}[.!?])$"
 )
 SENT_SPLIT_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z])")
 BAD_PREFIX_RE = re.compile(
-    r"^(It|This|That|These|Those|There|Here|He|She|They|We|You|I|As|In|On|At|For|With|By|From|The following|Figure|Table|Chapter|Section|However|Therefore|Thus|Moreover|Furthermore)\b"
+    r"^(It|This|That|These|Those|There|Here|He|She|They|We|You|I|As|On|At|With|By|From|"
+    r"The following|Figure|Table|Chapter|Section|However|Therefore|Thus|Moreover|Furthermore)\b",
+    re.IGNORECASE,
 )
-
 
 def extract_fact_episodes(doc_text: str) -> list[str]:
     episodes: list[str] = []
@@ -48,6 +52,7 @@ def extract_fact_episodes(doc_text: str) -> list[str]:
             continue
         episodes.append(f"Question: What {verb} {pred}\nAnswer: {subj} ({s})\n\n")
     return episodes
+
 
 
 def worker_ingest(worker_id: int, num_workers: int, target_tokens: int,

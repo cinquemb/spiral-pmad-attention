@@ -398,7 +398,7 @@ int main(int argc, char** argv) {
             }
             for (auto& kv : cart_weight) kv.second /= std::max(1e-12, sum_w);
             bool episode_completed = false;
-
+            
             // Helper: Dynamic Rolling-Context Phase-Annealed Attractor Retrieval
             // with Monotonic Causal Order Phase Cursor (prevents jumping backward or skipping ahead)
             auto apply_dynamic_attractor_guidance = [&](int step_idx,
@@ -417,10 +417,10 @@ int main(int argc, char** argv) {
                     const size_t P_bank = cart.num_episodes();
                     if (w_cart < 1e-4 || P_bank == 0) continue;
 
-                    // Self-tuning harmonic resolution & logarithmic relaxation budget with early convergence exit
-                    const int H_harm = std::min(8, std::max(4, static_cast<int>(2.0 + std::log10(std::max<size_t>(10, P_bank)))));
+                    // Uncapped Shannon-Nyquist harmonic resolution & logarithmic relaxation budget with early convergence exit
+                    const int H_harm = std::max(1, static_cast<int>(std::ceil(std::log2(static_cast<double>(std::max<size_t>(2, P_bank))))));
                     const int max_rsteps = std::min(24, std::max(8, static_cast<int>(6.0 + 2.0 * std::log2(std::max<size_t>(2, P_bank)))));
-                    double harm_w[8] = {0.0};
+                    std::vector<double> harm_w(H_harm, 0.0);
                     double hw_sum = 0.0;
                     for (int h = 0; h < H_harm; ++h) {
                         harm_w[h] = 1.0 / static_cast<double>(h + 1);
@@ -470,6 +470,7 @@ int main(int argc, char** argv) {
                     }
 
                     // Dynamic annealed relaxation steps over candidate attractors
+                    std::vector<double> zr(H_harm, 0.0), zi(H_harm, 0.0);
                     double beta = 28.0;
                     for (int rstep = 0; rstep < max_rsteps; ++rstep) {
                         double max_s = -1e30;
@@ -477,7 +478,8 @@ int main(int argc, char** argv) {
                             uint32_t p = cand_eps[ci];
                             if ((static_cast<size_t>(p) + 1) * N_sp > cart.ep_spin_pool.size()) continue;
                             const pmad::Quat16* attr = &cart.ep_spin_pool[static_cast<size_t>(p) * N_sp];
-                            double zr[8] = {0.0}, zi[8] = {0.0};
+                            std::fill(zr.begin(), zr.end(), 0.0);
+                            std::fill(zi.begin(), zi.end(), 0.0);
                             for (int j = 0; j < N_sp; ++j) {
                                 pmad::Quat dq = pmad::q_mul(phi_q[j], pmad::q_conj(pmad::q_from_16(attr[j])));
                                 double c1 = dq.w;
@@ -573,7 +575,6 @@ int main(int argc, char** argv) {
                     }
                 }
             };
-
 
 
             // 4-Beam Search over value-semantic SessionState maps
@@ -1097,10 +1098,11 @@ int main(int argc, char** argv) {
 
             std::cout << "{\"status\":\"ok\",\"cmd\":\"UNLEARN_NEG\",\"name\":\"" << name << "\"}\n" << std::flush;
         } else if (cmd == "SCORE_MMLU_QUERY") {
-            // Format: SCORE_MMLU_QUERY <pos_cart> <neg_cart_or_none> <q_len> <q_ids...> | <c0_len> <c0...> <c1_len> <c1...> <c2_len> <c2...> <c3_len> <c3...>
+            // Format: SCORE_MMLU_QUERY <pos_cart> <neg_cart_or_none> <h_harm> <q_len> <q_ids...> | <c0_len> <c0...> ...
             std::string pos_name, neg_name;
+            int h_harm = 5;
             size_t q_len = 0;
-            iss >> pos_name >> neg_name >> q_len;
+            iss >> pos_name >> neg_name >> h_harm >> q_len;
             auto it_pos = cartridges.find(pos_name);
             if (it_pos == cartridges.end()) {
                 std::cout << "{\"status\":\"error\",\"msg\":\"unknown pos cartridge\"}\n" << std::flush;
@@ -1127,16 +1129,16 @@ int main(int argc, char** argv) {
             }
 
             // 1. In-memory SU(2) spinor projection over positive & negative episode banks
-            auto pos_matches = pmad::functor_project_episodes(pos_c, q_toks, 2048);
+            auto pos_matches = pmad::functor_project_episodes(pos_c, q_toks, 2048, h_harm);
             double top1_pos = pos_matches.empty() ? 0.0 : pos_matches[0].first;
 
             std::vector<std::pair<double, uint32_t>> neg_matches;
             double top1_neg = 0.0;
             if (neg_c) {
-                neg_matches = pmad::functor_project_episodes(*neg_c, q_toks, 2048);
+                neg_matches = pmad::functor_project_episodes(*neg_c, q_toks, 2048, h_harm);
                 if (!neg_matches.empty()) top1_neg = neg_matches[0].first;
             }
-
+            
             // 2. Accumulate token-level resonance across all 128 K-checkpoints (1, 17, ..., 2033) directly in C++
             std::vector<double> t_map(pos_c.V, 0.0);
             std::array<std::array<double, 4>, 128> tres_k{};

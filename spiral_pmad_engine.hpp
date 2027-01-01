@@ -1570,15 +1570,26 @@ inline void apply_functorial_colimit_reweight(
 
     // Functorial Projection F : C_source -> C_target (PMADLean/Functor.lean):
     // Maps a realized token sequence onto the top-K nearest episodes in `target`
-    // via multi-harmonic SU(2)^{N_spin} spinor resonance (zero hardcoded rules).
+    // via parameterized H-harmonic SU(2)^{N_spin} geodesic spinor resonance
+    // (scalar dot-product Chebyshev recurrence over flat Quat16 CSR pools).
     inline std::vector<std::pair<double, uint32_t>> functor_project_episodes(
         const PMADCartridge& target,
         const std::vector<int>& reply_tokens,
-        size_t top_k = 3) {
+        size_t top_k = 3,
+        int h_harm = 5) {
 
         std::vector<std::pair<double, uint32_t>> scored;
         size_t P = target.num_episodes();
         if (P == 0 || reply_tokens.empty()) return scored;
+
+        h_harm = std::max(1, std::min(64, h_harm));
+        double harm_w[64] = {0.0};
+        double w_sum = 0.0;
+        for (int h = 0; h < h_harm; ++h) {
+            harm_w[h] = 1.0 / static_cast<double>(h + 1);
+            w_sum += harm_w[h];
+        }
+        for (int h = 0; h < h_harm; ++h) harm_w[h] /= w_sum;
 
         const int N_sp = target.N_spin;
         const double inv_N = 1.0 / static_cast<double>(N_sp);
@@ -1586,13 +1597,12 @@ inline void apply_functorial_colimit_reweight(
         std::vector<Quat> reply_q = target.compute_cue_spinor(
             reply_tokens.data(), reply_tokens.size(), &q_chain);
 
-        const double harm_w[4] = {0.48, 0.24, 0.16, 0.12};
         scored.reserve(P);
         for (uint32_t p = 0; p < static_cast<uint32_t>(P); ++p) {
             const Quat16* attr = &target.ep_spin_pool[static_cast<size_t>(p) * N_sp];
 
-            double zr[4] = {0.0, 0.0, 0.0, 0.0};
-            double zi[4] = {0.0, 0.0, 0.0, 0.0};
+            double zr[64] = {0.0};
+            double zi[64] = {0.0};
             for (int j = 0; j < N_sp; ++j) {
                 Quat aj = q_from_16(attr[j]);
                 Quat dq = q_mul(reply_q[j], q_conj(aj));
@@ -1600,7 +1610,7 @@ inline void apply_functorial_colimit_reweight(
                 double s1 = std::sqrt(dq.x * dq.x + dq.y * dq.y + dq.z * dq.z);
                 double ch = c1, sh = s1;
                 zr[0] += ch; zi[0] += sh;
-                for (int h = 1; h < 4; ++h) {
+                for (int h = 1; h < h_harm; ++h) {
                     double nc = ch * c1 - sh * s1;
                     double ns = sh * c1 + ch * s1;
                     ch = nc; sh = ns;
@@ -1608,7 +1618,7 @@ inline void apply_functorial_colimit_reweight(
                 }
             }
             double sp = 0.0;
-            for (int h = 0; h < 4; ++h) {
+            for (int h = 0; h < h_harm; ++h) {
                 double re = zr[h] * inv_N;
                 double im = zi[h] * inv_N;
                 sp += harm_w[h] * (re * re + im * im);

@@ -290,7 +290,8 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
     avg_ms = sum(latencies) / max(1, len(latencies))
     return {"task": "Lean4-Tactic", "n": len(subset), "verified": verified, "pass_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
 
-def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) -> dict:
+def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, harmonics: int = 5) -> dict:
+
     import gc
     import random
     import zlib
@@ -424,12 +425,13 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1) ->
         # Single C++ roundtrip: SU(2) spinor projection + 128-K token & word resonance + top-3 episodes
         ch_payload = " ".join(f"{len(ct)} " + " ".join(map(str, ct)) for ct in ch_id_lists)
         q_res = send_cmd(
-            proc,
-            f"SCORE_MMLU_QUERY reasoning-mmlu neg-mmlu {len(q_only_ids)} "
-            + " ".join(map(str, q_only_ids))
-            + " | "
-            + ch_payload,
-        )
+             proc,
+             f"SCORE_MMLU_QUERY reasoning-mmlu neg-mmlu {harmonics} {len(q_only_ids)} "
+             + " ".join(map(str, q_only_ids))
+             + " | "
+             + ch_payload,
+         )
+
 
         top1_pos_res[idx] = float(q_res.get("top1_pos", 0.0))
         top1_neg_res[idx] = float(q_res.get("top1_neg", 0.0))
@@ -1017,6 +1019,8 @@ def main():
     p.add_argument("--mmlu-n", type=int, default=50)
     p.add_argument("--gsm8k-n", type=int, default=50)
     p.add_argument("--lean-n", type=int, default=20)
+    p.add_argument("--harmonics", type=int, default=4, help="Number of SU(2) spinor harmonics for MMLU retrieval")
+
     args = p.parse_args()
 
     tok = AutoTokenizer.from_pretrained(args.tokenizer, trust_remote_code=True)
@@ -1029,7 +1033,7 @@ def main():
         results.append(eval_lean_tactics(proc, tok, args.vocab_cap, args.lean_dir, args.lean_n, max_tokens=64))
     if args.mmlu_n > 0:
         print(f"Running MMLU Zero-Shot ({args.mmlu_n} questions)...")
-        results.append(eval_mmlu(proc, tok, args.vocab_cap, args.mmlu_n, max_tokens=500))
+        results.append(eval_mmlu(proc, tok, args.vocab_cap, args.mmlu_n, max_tokens=500, harmonics=args.harmonics))
     if args.gsm8k_n > 0:
         print(f"Running GSM8K Math ({args.gsm8k_n} problems)...")
         results.append(eval_gsm8k(proc, tok, args.vocab_cap, args.gsm8k_n, max_tokens=160))

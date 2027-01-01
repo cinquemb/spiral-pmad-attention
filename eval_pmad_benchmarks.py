@@ -1019,7 +1019,7 @@ def main():
     p.add_argument("--mmlu-n", type=int, default=50)
     p.add_argument("--gsm8k-n", type=int, default=50)
     p.add_argument("--lean-n", type=int, default=20)
-    p.add_argument("--harmonics", type=int, default=4, help="Number of SU(2) spinor harmonics for MMLU retrieval")
+    p.add_argument("--harmonics", type=int, default=1, help="Number of SU(2) spinor harmonics for MMLU retrieval")
 
     args = p.parse_args()
 

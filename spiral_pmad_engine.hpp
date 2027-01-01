@@ -1576,7 +1576,7 @@ inline void apply_functorial_colimit_reweight(
         const PMADCartridge& target,
         const std::vector<int>& reply_tokens,
         size_t top_k = 3,
-        int h_harm = 5) {
+        int h_harm = 1) {
 
         std::vector<std::pair<double, uint32_t>> scored;
         size_t P = target.num_episodes();

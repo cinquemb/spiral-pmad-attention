@@ -1100,7 +1100,7 @@ int main(int argc, char** argv) {
         } else if (cmd == "SCORE_MMLU_QUERY") {
             // Format: SCORE_MMLU_QUERY <pos_cart> <neg_cart_or_none> <h_harm> <q_len> <q_ids...> | <c0_len> <c0...> ...
             std::string pos_name, neg_name;
-            int h_harm = 5;
+            int h_harm = 1;
             size_t q_len = 0;
             iss >> pos_name >> neg_name >> h_harm >> q_len;
             auto it_pos = cartridges.find(pos_name);

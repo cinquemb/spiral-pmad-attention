@@ -213,6 +213,16 @@ struct PMADCartridge {
         ep_index_dirty = true;
     }
 
+    void truncate_episodes(size_t p_keep) {
+        if (p_keep >= num_episodes()) return;
+        ep_spin_pool.resize(p_keep * static_cast<size_t>(N_spin));
+        uint32_t tok_end = ep_row_ptr[p_keep];
+        ep_row_ptr.resize(p_keep + 1);
+        ep_tok_pool.resize(tok_end);
+        tok_to_episodes.clear();
+        ep_index_dirty = true;
+    }
+
     void append_episode(const std::vector<Quat16>& spin, const int* toks, size_t n_toks) {
         if (num_episodes() >= 5000000) return; // Cap at 5,000,000 flat CSR episodes
         uint32_t new_id = static_cast<uint32_t>(num_episodes());
@@ -535,6 +545,7 @@ struct PMADCartridge {
         return true;
 
     }
+
 
     bool save_pmad(const std::string& path) const {
         std::ofstream fout(path, std::ios::binary);

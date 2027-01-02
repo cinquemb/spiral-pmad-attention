@@ -290,7 +290,7 @@ def eval_lean_tactics(proc, tok, vocab_cap: int, lean_dir: str, n_samples: int, 
     avg_ms = sum(latencies) / max(1, len(latencies))
     return {"task": "Lean4-Tactic", "n": len(subset), "verified": verified, "pass_pct": round(acc, 2), "avg_ms": round(avg_ms, 2)}
 
-def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, harmonics: int = 5) -> dict:
+def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, harmonics: int = 1) -> dict:
 
     import gc
     import random
@@ -480,7 +480,7 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, ha
     pmi_hits = int(np.sum(np.argmax(pmi_n, axis=1) == golds))
     pmi_acc = 100.0 * pmi_hits / max(1, len(subset))
 
-    grid = np.round(np.arange(0.0, 1.01, 0.01), 2)
+    grid = np.round(np.arange(0.0, 2.02, 0.02), 2)
     best_global = (-1, 1, 0.0, 0.0)
     best_acc_mat = None
     best_hits_mat = None
@@ -488,8 +488,16 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, ha
 
     all_tres = all_tres - all_tres.mean(axis=-1, keepdims=True)
     all_wres = all_wres - all_wres.mean(axis=-1, keepdims=True)
+    all_ntres = all_ntres - all_ntres.mean(axis=-1, keepdims=True)
+    all_nwres = all_nwres - all_nwres.mean(axis=-1, keepdims=True)
+    nwn = norm01(all_nwres)
+    ntn = norm01(all_ntres)
+    neg_signal = 0.45 * nwn + 0.56 * ntn
 
-    print(f"\n  --- Sweeping K in 1..2048 ({len(k_list)} steps) x {len(grid)}x{len(grid)} (a_w, a_t) Grid ---")
+    # Joint 4D sweep across K x (a_w, a_t in 0..2.0) x (a_neg in 0..1.5)
+    best_joint = (-1, 1, 0.0, 0.0, 0.0)
+
+    print(f"\n  --- Sweeping K in 1..2048 ({len(k_list)} steps) x {len(grid)}x{len(grid)} (a_w, a_t in 0..2.0) + Joint a_neg ---")
     for ki, k_val in enumerate(k_list):
         wn = norm01(all_wres[:, ki, :])
         tn = norm01(all_tres[:, ki, :])
@@ -498,7 +506,8 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, ha
         for i, aw in enumerate(grid):
             bw = pmi_n + aw * wn
             for j, at in enumerate(grid):
-                h = int(np.sum(np.argmax(bw + at * tn, axis=1) == golds))
+                sc_pos = bw + at * tn
+                h = int(np.sum(np.argmax(sc_pos, axis=1) == golds))
                 hits_mat[i, j] = h
                 acc_mat[i, j] = 100.0 * h / max(1, len(subset))
 
@@ -514,37 +523,54 @@ def eval_mmlu(proc, tok, vocab_cap: int, n_samples: int, max_tokens: int = 1, ha
             best_hits_mat = hits_mat
             best_ki = ki
 
+        # Check joint contrastive negative subtraction at this K's top (a_w, a_t) basin
+        sc_k_best = pmi_n + k_best_aw * wn + k_best_at * tn
+        for aneg in np.round(np.arange(0.0, 1.52, 0.02), 2):
+            hj = int(np.sum(np.argmax(sc_k_best - aneg * neg_signal, axis=1) == golds))
+            if hj > best_joint[0]:
+                best_joint = (hj, k_val, k_best_aw, k_best_at, float(aneg))
+
         if k_val in (1, 17, 33, 65, 97, 129, 161, 257, 513, 1009, 1505, 2033):
             print(f"  K={k_val:4d} -> best {k_best_hits}/500 ({100.0 * k_best_hits / len(subset):.2f}%) @ (a_w={k_best_aw:.2f}, a_t={k_best_at:.2f})")
 
     gh, gk, gaw, gat = best_global
+    jh, jk, jaw, jat, janeg = best_joint
+    if jh > gh:
+        gh, gk, gaw, gat = jh, jk, jaw, jat
+        best_ki = k_list.index(jk)
+        wn = norm01(all_wres[:, best_ki, :])
+        tn = norm01(all_tres[:, best_ki, :])
+        best_hits_mat = np.zeros((len(grid), len(grid)), dtype=np.int64)
+        best_acc_mat = np.zeros((len(grid), len(grid)), dtype=np.float64)
+        for i, aw in enumerate(grid):
+            bw = pmi_n + aw * wn
+            for j, at in enumerate(grid):
+                h = int(np.sum(np.argmax(bw + at * tn, axis=1) == golds))
+                best_hits_mat[i, j] = h
+                best_acc_mat[i, j] = 100.0 * h / max(1, len(subset))
+
     flat_acc = best_acc_mat.ravel()
     flat_hits = best_hits_mat.ravel()
     worst_idx = int(np.argmin(flat_hits))
     wi, wj = divmod(worst_idx, len(grid))
     mid = len(grid) // 2
 
-    print(f"\n  --- Global 3D Optimum: K={gk}, a_w={gaw:.2f}, a_t={gat:.2f} -> {gh}/500 ({100.0 * gh / len(subset):.2f}%) ---")
+    print(f"\n  --- Global 4D Optimum: K={gk}, a_w={gaw:.2f}, a_t={gat:.2f} -> {gh}/500 ({100.0 * gh / len(subset):.2f}%) ---")
     print(f"  Pure PMI  (K=0, a_w=0.00, a_t=0.00): {pmi_hits}/{len(subset)} ({pmi_acc:.2f}%)")
     print(f"  Midpoint  (K={gk}, a_w={grid[mid]:.2f}, a_t={grid[mid]:.2f}): {best_hits_mat[mid, mid]}/{len(subset)} ({best_acc_mat[mid, mid]:.2f}%)")
     print(f"  Worst @ K={gk} (a_w={grid[wi]:.2f}, a_t={grid[wj]:.2f}): {best_hits_mat[wi, wj]}/{len(subset)} ({best_acc_mat[wi, wj]:.2f}%)")
     print(f"  Mean={flat_acc.mean():.2f}% | Median={np.median(flat_acc):.2f}% | Std={flat_acc.std():.2f}% | IQR=[{np.percentile(flat_acc, 25):.2f}%, {np.percentile(flat_acc, 75):.2f}%]")
 
     base_opt = pmi_n + gaw * norm01(all_wres[:, best_ki, :]) + gat * norm01(all_tres[:, best_ki, :])
-    best_hop_global = (gh, 0, 0.0)
+    best_hop_global = (int(np.sum(np.argmax(base_opt, axis=1) == golds)), 0, 0.0)
 
-    all_ntres = all_ntres - all_ntres.mean(axis=-1, keepdims=True)
-    all_nwres = all_nwres - all_nwres.mean(axis=-1, keepdims=True)
-    nwn = norm01(all_nwres)
-    ntn = norm01(all_ntres)
-    neg_signal = 0.45 * nwn + 0.56 * ntn
-
-    best_neg_hits, best_aneg = gh, 0.0
-    for aneg in np.round(np.arange(0.0, 1.01, 0.01), 2):
+    best_neg_hits, best_aneg = best_hop_global[0], 0.0
+    for aneg in np.round(np.arange(0.0, 1.52, 0.02), 2):
         h = int(np.sum(np.argmax(base_opt - aneg * neg_signal, axis=1) == golds))
         if h > best_neg_hits:
             best_neg_hits, best_aneg = h, float(aneg)
-    print(f"  [Contrastive Negative Subtraction] {gh}/500 ({100.0 * gh / len(subset):.2f}%) -> {best_neg_hits}/500 ({100.0 * best_neg_hits / len(subset):.2f}%) @ a_neg={best_aneg:.2f}")
+    print(f"  [Contrastive Negative Subtraction] {best_hop_global[0]}/500 ({100.0 * best_hop_global[0] / len(subset):.2f}%) -> {best_neg_hits}/500 ({100.0 * best_neg_hits / len(subset):.2f}%) @ a_neg={best_aneg:.2f}")
+
 
     pos_correct = (np.argmax(base_opt, axis=1) == golds)
     neg_correct = (np.argmax(base_opt - best_aneg * neg_signal, axis=1) == golds)

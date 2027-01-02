@@ -139,6 +139,28 @@ int main(int argc, char** argv) {
             
             it->second->clear_episodes();
             std::cout << "{\"status\":\"ok\",\"cmd\":\"CLEAR_EPISODES\",\"name\":\"" << name << "\"}\n" << std::flush;
+        } else if (cmd == "TRUNCATE_EPISODES") {
+            std::string name;
+            size_t p_keep = 0;
+            iss >> name >> p_keep;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            it->second->truncate_episodes(p_keep);
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"TRUNCATE_EPISODES\",\"name\":\"" << name
+                      << "\",\"episodes\":" << it->second->num_episodes() << "}\n" << std::flush;
+        } else if (cmd == "COUNT_EPISODES") {
+            std::string name;
+            iss >> name;
+            auto it = cartridges.find(name);
+            if (it == cartridges.end()) {
+                std::cout << "{\"status\":\"error\",\"msg\":\"unknown cartridge\"}\n" << std::flush;
+                continue;
+            }
+            std::cout << "{\"status\":\"ok\",\"cmd\":\"COUNT_EPISODES\",\"episodes\":"
+                      << it->second->num_episodes() << "}\n" << std::flush;
         } else if (cmd == "LEARN_STREAM") {
             std::string name;
             iss >> name;
